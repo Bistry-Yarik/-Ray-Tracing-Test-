@@ -130,15 +130,23 @@ struct Ray {
 };
 
 float3 trace(float3 origin, float3 direction, Hit first) {
-    Ray stack[16];
-    stack[0].origin = origin;
-    stack[0].direction = direction;
-    stack[0].energy = 1;
-    stack[0].depth = 0;
+    // Shader Model 5 supports dynamic indexes on vector temporaries. FXC
+    // requires unrolling when dynamically indexing an array of structures.
+    float4 origins[16];
+    float4 directions[16];
+    float4 energies[16];
+    origins[0] = float4(origin, 0);
+    directions[0] = float4(direction, 0);
+    energies[0] = float4(1, 1, 1, 0);
     int count = 1;
     float3 result = 0;
     [loop] for (int steps = 0; steps < 128 && count > 0; ++steps) {
-        Ray ray = stack[--count];
+        --count;
+        Ray ray;
+        ray.origin = origins[count].xyz;
+        ray.direction = directions[count].xyz;
+        ray.energy = energies[count].xyz;
+        ray.depth = (int)origins[count].w;
         Hit hit = first;
         if (ray.depth != 0) hit = intersectScene(ray.origin, ray.direction, 100);
         [loop] for (int hop = 0; hop < 4 && hit.id >= 0; ++hop) {
@@ -189,7 +197,12 @@ float3 trace(float3 origin, float3 direction, Hit first) {
             transmitted.energy = spectrum * glass * (1 - fresnel) * (.6 + .4 * object.color.rgb);
             transmitted.depth = ray.depth + 1;
             float3 energy = transmitted.energy;
-            if (count < 15 && max(energy.x, max(energy.y, energy.z)) >= .005) stack[count++] = transmitted;
+            if (count < 15 && max(energy.x, max(energy.y, energy.z)) >= .005) {
+                origins[count] = float4(transmitted.origin, transmitted.depth);
+                directions[count] = float4(transmitted.direction, 0);
+                energies[count] = float4(transmitted.energy, 0);
+                ++count;
+            }
         }
         Ray reflected;
         reflected.origin = surfacePoint + bias;
@@ -197,7 +210,12 @@ float3 trace(float3 origin, float3 direction, Hit first) {
         reflected.energy = ray.energy * reflection;
         reflected.depth = ray.depth + 1;
         float3 energy = reflected.energy;
-        if (max(energy.x, max(energy.y, energy.z)) >= .005) stack[count++] = reflected;
+        if (max(energy.x, max(energy.y, energy.z)) >= .005) {
+                origins[count] = float4(reflected.origin, reflected.depth);
+                directions[count] = float4(reflected.direction, 0);
+                energies[count] = float4(reflected.energy, 0);
+                ++count;
+            }
     }
     return result;
 }
