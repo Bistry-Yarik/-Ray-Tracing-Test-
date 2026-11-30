@@ -129,16 +129,54 @@ struct Ray {
     int depth;
 };
 
-float3 trace(float3 origin, float3 direction, Hit first) {
-    Ray stack[16];
-    stack[0].origin = origin;
-    stack[0].direction = direction;
-    stack[0].energy = 1;
-    stack[0].depth = 0;
+// Each of the 32 threads owns a disjoint 16-slot stack. FXC can index
+// group memory without unrolling the ray traversal loop.
+groupshared float4 origins[512];
+groupshared float4 directions[512];
+groupshared float4 energies[512];
+
+void pushRay(uint start, inout int count, Ray ray, int limit) {
+    if (count < limit && max(ray.energy.x, max(ray.energy.y, ray.energy.z)) >= .005) {
+        origins[start + count] = float4(ray.origin, ray.depth);
+        directions[start + count] = float4(ray.direction, 0);
+        energies[start + count] = float4(ray.energy, 0);
+        count++;
+    }
+}
+
+float addTransmission(uint start, inout int count, Ray ray, float3 position,
+                       float3 normal, bool front, float index, float3 mask,
+                       float glass, float3 tint, float cosine) {
+    float3 spectrum = ray.energy * mask;
+    if (max(spectrum.x, max(spectrum.y, spectrum.z)) < .005) return 0;
+    index = max(1, index);
+    float3 direction = refract(ray.direction, normal, front ? 1.0 / index : index);
+    float base = (index - 1) / (index + 1);
+    float fresnel = dot(direction, direction) < .5 ? 1 : base * base + (1 - base * base) * pow(1 - cosine, 5);
+    Ray child;
+    child.origin = position;
+    child.direction = direction;
+    child.energy = spectrum * glass * (1 - fresnel) * tint;
+    child.depth = ray.depth + 1;
+    pushRay(start, count, child, 15);
+    return glass * fresnel;
+}
+
+float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex) {
+    uint stackStart = threadIndex * 16;
+    origins[stackStart] = float4(origin, 0);
+    directions[stackStart] = float4(direction, 0);
+    energies[stackStart] = float4(1, 1, 1, 0);
     int count = 1;
     float3 result = 0;
-    [loop] for (int steps = 0; steps < 128 && count > 0; ++steps) {
-        Ray ray = stack[--count];
+    [loop] for (int steps = 0; steps < 128; ++steps) {
+        if (count == 0) break;
+        --count;
+        Ray ray;
+        ray.origin = origins[stackStart + count].xyz;
+        ray.direction = directions[stackStart + count].xyz;
+        ray.energy = energies[stackStart + count].xyz;
+        ray.depth = (int)origins[stackStart + count].w;
         Hit hit = first;
         if (ray.depth != 0) hit = intersectScene(ray.origin, ray.direction, 100);
         [loop] for (int hop = 0; hop < 4 && hit.id >= 0; ++hop) {
@@ -170,39 +208,34 @@ float3 trace(float3 origin, float3 direction, Hit first) {
         if (ray.depth >= (int)forward.w) continue;
         float cosine = saturate(-dot(ray.direction, normal));
         float3 reflection = object.optics.x;
-        bool dispersive = object.optics.z > 0;
-        [loop] for (int channel = 0; channel < 3; ++channel) {
-            if (!dispersive && channel > 0) break;
-            float3 mask = 1;
-            if (dispersive) { mask = 0; mask[channel] = 1; }
-            float3 spectrum = ray.energy * mask;
-            if (glass <= 0 || max(spectrum.x, max(spectrum.y, spectrum.z)) < .005) continue;
-            float index = max(1.0, object.transfer.w + (dispersive ? (channel - 1) * object.optics.z : 0));
-            float3 direction = refract(ray.direction, normal, front ? 1.0 / index : index);
-            float base = (index - 1) / (index + 1);
-            float fresnel = dot(direction, direction) < .5 ? 1 : base * base + (1 - base * base) * pow(1 - cosine, 5);
-            reflection += mask * glass * fresnel;
-            Ray transmitted;
-            transmitted.origin = surfacePoint - bias;
-            transmitted.direction = direction;
-            transmitted.energy = spectrum * glass * (1 - fresnel) * (.6 + .4 * object.color.rgb);
-            transmitted.depth = ray.depth + 1;
-            float3 energy = transmitted.energy;
-            if (count < 15 && max(energy.x, max(energy.y, energy.z)) >= .005) stack[count++] = transmitted;
+        if (glass > 0) {
+            float index = object.transfer.w;
+            float3 tint = .6 + .4 * object.color.rgb;
+            float3 position = surfacePoint - bias;
+            if (object.optics.z > 0) {
+                reflection.r += addTransmission(stackStart, count, ray, position, normal, front,
+                    index - object.optics.z, float3(1, 0, 0), glass, tint, cosine);
+                reflection.g += addTransmission(stackStart, count, ray, position, normal, front,
+                    index, float3(0, 1, 0), glass, tint, cosine);
+                reflection.b += addTransmission(stackStart, count, ray, position, normal, front,
+                    index + object.optics.z, float3(0, 0, 1), glass, tint, cosine);
+            } else {
+                reflection += addTransmission(stackStart, count, ray, position, normal, front,
+                    index, float3(1, 1, 1), glass, tint, cosine);
+            }
         }
         Ray reflected;
         reflected.origin = surfacePoint + bias;
         reflected.direction = reflect(ray.direction, normal);
         reflected.energy = ray.energy * reflection;
         reflected.depth = ray.depth + 1;
-        float3 energy = reflected.energy;
-        if (max(energy.x, max(energy.y, energy.z)) >= .005) stack[count++] = reflected;
+        pushRay(stackStart, count, reflected, 16);
     }
     return result;
 }
 
-[numthreads(8, 8, 1)]
-void main(uint3 thread : SV_DispatchThreadID) {
+[numthreads(8, 4, 1)]
+void main(uint3 thread : SV_DispatchThreadID, uint threadIndex : SV_GroupIndex) {
     if (thread.x >= frame.x || thread.y >= frame.y) return;
     float2 uv = (float2(thread.xy) + .5) / float2(frame.xy) * 2 - 1;
     uv.y = -uv.y;
@@ -214,7 +247,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
         direction = normalize(forward.xyz + right.xyz * (.625 * uv.x * frame.x / frame.y) + up.xyz * (.625 * uv.y));
     }
     Hit hit = intersectScene(eye.xyz, direction, 100);
-    float3 color = trace(eye.xyz, direction, hit);
+    float3 color = trace(eye.xyz, direction, hit, threadIndex);
     uint id = hit.id < 0 ? 0 : (uint)objects[hit.id].transfer.z;
     if (id == 0 && hit.id >= 0) id = (uint)(hit.id + 1);
     if (id > 0 && id == frame.w) color = .88 * color + .035;
