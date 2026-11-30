@@ -32,6 +32,7 @@ type renderObject struct {
 	Partner, Pick           int
 	Clip                    [2]float64
 	Reflection, Glass, Glow float64
+	IOR, Dispersion         float64
 }
 
 func (o *renderObject) visibleHit(distance float64, origin, direction vector) bool {
@@ -39,8 +40,15 @@ func (o *renderObject) visibleHit(distance float64, origin, direction vector) bo
 		o.Clip[1]*(origin[2]+direction[2]*distance-o.Clip[0]) >= -rayBias)
 }
 
+func (o *renderObject) refractiveIndex() float64 {
+	if o.IOR == 0 {
+		return 1.5
+	}
+	return o.IOR
+}
+
 type renderScene struct {
-	BounceLimit   *int
+	BounceLimit   *float64
 	Width, Height int
 	Position      vector
 	Right, Up     vector
@@ -193,7 +201,11 @@ func (s *renderScene) lighting(point, normal vector, current int) vector {
 	return light
 }
 
-func (s *renderScene) trace(origin, direction vector, hit rayHit, depth int) vector {
+func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64, budget *int, spectrum int) vector {
+	if *budget <= 0 {
+		return vector{}
+	}
+	*budget--
 	for hop := 0; hit.index >= 0 && s.Objects[hit.index].Shape >= 2; hop++ {
 		if hop >= 4 {
 			return vector{}
@@ -217,10 +229,9 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth int) vec
 	o := &s.Objects[hit.index]
 	point := origin.add(direction, hit.t)
 	normal := hit.normal
-	eta := 1.0 / 1.5
-	if direction.dot(normal) > 0 {
+	entering := direction.dot(normal) <= 0
+	if !entering {
 		normal = normal.scale(-1)
-		eta = 1.5
 	}
 	front := point.add(normal, 2*rayBias)
 	glass := (1 - o.Reflection) * o.Glass
@@ -235,31 +246,62 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth int) vec
 	if depth == 0 {
 		return color
 	}
-	incidence := -direction.dot(normal)
-	d := 1 - eta*eta*(1-incidence*incidence)
-	fresnel := 1.0
-	if d >= 0 {
-		oneMinus := 1 - incidence
-		fresnel = .04 + .96*oneMinus*oneMinus*oneMinus*oneMinus*oneMinus
+	incidence := max(0, min(1, -direction.dot(normal)))
+	reflection := vector{o.Reflection, o.Reflection, o.Reflection}
+	channels := 1
+	if o.Dispersion > 0 {
+		channels = 3
 	}
-	reflection := o.Reflection + glass*fresnel
-	if reflection > .06 {
+	for channel := 0; channel < channels && glass > 0; channel++ {
+		mask := spectrum
+		if channels == 3 {
+			mask &= 1 << channel
+		}
+		if mask == 0 {
+			continue
+		}
+		index := o.refractiveIndex()
+		if channels == 3 {
+			index = max(1, index+float64(channel-1)*o.Dispersion)
+		}
+		eta := 1 / index
+		if !entering {
+			eta = index
+		}
+		d := 1 - eta*eta*(1-incidence*incidence)
+		fresnel := 1.0
+		if d >= 0 {
+			base := (index - 1) / (index + 1)
+			fresnel = base*base + (1-base*base)*math.Pow(1-incidence, 5)
+		}
+		for axis := range reflection {
+			if mask&(1<<axis) != 0 {
+				reflection[axis] += glass * fresnel
+			}
+		}
+		transmission := glass * (1 - fresnel)
+		if transmission > .005 {
+			back := point.add(normal, -2*rayBias)
+			out := direction.scale(eta).add(normal, eta*incidence-math.Sqrt(d))
+			seen := s.trace(back, out, s.intersect(back, out, 100), depth-1, budget, mask)
+			for axis := range color {
+				if mask&(1<<axis) != 0 {
+					color[axis] += transmission * seen[axis] * (.6 + .4*o.Color[axis])
+				}
+			}
+		}
+	}
+	if max(reflection[0], reflection[1], reflection[2]) > .005 {
 		out := direction.add(normal, 2*incidence)
-		color = color.add(s.trace(front, out, s.intersect(front, out, 100), depth-1), reflection)
-	}
-	transmission := glass * (1 - fresnel)
-	if transmission > .02 {
-		back := point.add(normal, -2*rayBias)
-		out := direction.scale(eta).add(normal, eta*incidence-math.Sqrt(d))
-		seen := s.trace(back, out, s.intersect(back, out, 100), depth-1)
+		seen := s.trace(front, out, s.intersect(front, out, 100), depth-1, budget, spectrum)
 		for axis := range color {
-			color[axis] += transmission * seen[axis] * (.6 + .4*o.Color[axis])
+			color[axis] += reflection[axis] * seen[axis]
 		}
 	}
 	return color
 }
 
-func (s *renderScene) bounceLimit() int {
+func (s *renderScene) bounceLimit() float64 {
 	if s.BounceLimit == nil {
 		return 3
 	}
@@ -295,7 +337,8 @@ func renderFrame(s *renderScene) []byte {
 						direction = s.Forward.add(s.Right, .625*u*float64(s.Width)/float64(s.Height)).add(s.Up, .625*v).unit()
 					}
 					hit := s.intersect(s.Position, direction, 100)
-					color := s.trace(s.Position, direction, hit, depth)
+					budget := 128
+					color := s.trace(s.Position, direction, hit, depth, &budget, 7)
 					pick := 0
 					if hit.index >= 0 {
 						pick = s.Objects[hit.index].Pick
@@ -321,14 +364,14 @@ func renderFrame(s *renderScene) []byte {
 }
 
 func (s *renderScene) valid() bool {
-	if depth := s.bounceLimit(); depth < 0 || depth > 8 {
+	if depth := s.bounceLimit(); depth < 0 || depth != math.Trunc(depth) {
 		return false
 	}
 	if s.Width < 1 || s.Width > 2560 || s.Height < 1 || s.Height > 1440 || len(s.Objects) > 60 {
 		return false
 	}
 	for _, o := range s.Objects {
-		if o.Pick < 0 || o.Pick > 60 || (o.Clip[1] != 0 && math.Abs(o.Clip[1]) != 1) || o.Shape < 0 || o.Shape > 3 || min(o.Extent[0], o.Extent[1], o.Extent[2]) < .005 ||
+		if o.refractiveIndex() < 1 || o.refractiveIndex() > 3 || o.Dispersion < 0 || o.Dispersion > .3 || o.Pick < 0 || o.Pick > 60 || (o.Clip[1] != 0 && math.Abs(o.Clip[1]) != 1) || o.Shape < 0 || o.Shape > 3 || min(o.Extent[0], o.Extent[1], o.Extent[2]) < .005 ||
 			o.Reflection < 0 || o.Reflection > 1 || o.Glass < 0 || o.Glass > 1 || o.Glow < 0 || o.Glow > 1 ||
 			min(o.Color[0], o.Color[1], o.Color[2]) < 0 || max(o.Color[0], o.Color[1], o.Color[2]) > 1 {
 			return false

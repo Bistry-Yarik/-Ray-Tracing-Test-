@@ -184,7 +184,7 @@ func packScene(s *renderScene) gpuScene {
 	data := gpuScene{
 		Frame: [4]uint32{uint32(s.Width), uint32(s.Height), uint32(len(s.Objects)), uint32(s.Selected + 1)},
 		Eye:   vector4(s.Position, 0), Right: vector4(s.Right, 0),
-		Up: vector4(s.Up, 0), Forward: vector4(s.Forward, float32(s.bounceLimit())),
+		Up: vector4(s.Up, 0), Forward: vector4(s.Forward, float32(min(s.bounceLimit(), 128))),
 	}
 	if s.Panorama {
 		data.Right[3] = 1
@@ -194,8 +194,8 @@ func packScene(s *renderScene) gpuScene {
 			Center:   vector4(o.Position, float32(o.Shape)),
 			Extent:   vector4(o.Extent, float32(o.Partner)),
 			Color:    vector4(o.Color, float32(o.Glow)),
-			Optics:   float4{float32(o.Reflection), float32(o.Glass)},
-			Transfer: float4{float32(o.Clip[0]), float32(o.Clip[1]), float32(o.Pick)},
+			Optics:   float4{float32(o.Reflection), float32(o.Glass), float32(o.Dispersion)},
+			Transfer: float4{float32(o.Clip[0]), float32(o.Clip[1]), float32(o.Pick), float32(o.refractiveIndex())},
 		}
 	}
 	return data

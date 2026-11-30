@@ -130,14 +130,14 @@ struct Ray {
 };
 
 float3 trace(float3 origin, float3 direction, Hit first) {
-    Ray stack[9];
+    Ray stack[16];
     stack[0].origin = origin;
     stack[0].direction = direction;
     stack[0].energy = 1;
     stack[0].depth = 0;
     int count = 1;
     float3 result = 0;
-    [loop] for (int steps = 0; steps < 36 && count > 0; ++steps) {
+    [loop] for (int steps = 0; steps < 128 && count > 0; ++steps) {
         Ray ray = stack[--count];
         Hit hit = first;
         if (ray.depth != 0) hit = intersectScene(ray.origin, ray.direction, 100);
@@ -169,26 +169,34 @@ float3 trace(float3 origin, float3 direction, Hit first) {
             result += ray.energy * object.color.rgb * diffuse * lighting(surfacePoint + bias, normal, hit.id);
         if (ray.depth >= (int)forward.w) continue;
         float cosine = saturate(-dot(ray.direction, normal));
-        float3 transmitted = refract(ray.direction, normal, front ? (1.0 / 1.5) : 1.5);
-        float fresnel = dot(transmitted, transmitted) < .5 ? 1 : .04 + .96 * pow(1 - cosine, 5);
-        float reflection = object.optics.x + glass * fresnel;
-        float transmission = glass * (1 - fresnel);
-        if (reflection > .06 && count < 9) {
-            Ray bounce;
-            bounce.origin = surfacePoint + bias;
-            bounce.direction = reflect(ray.direction, normal);
-            bounce.energy = ray.energy * reflection;
-            bounce.depth = ray.depth + 1;
-            stack[count++] = bounce;
+        float3 reflection = object.optics.x;
+        bool dispersive = object.optics.z > 0;
+        [loop] for (int channel = 0; channel < 3; ++channel) {
+            if (!dispersive && channel > 0) break;
+            float3 mask = 1;
+            if (dispersive) { mask = 0; mask[channel] = 1; }
+            float3 spectrum = ray.energy * mask;
+            if (glass <= 0 || max(spectrum.x, max(spectrum.y, spectrum.z)) < .005) continue;
+            float index = max(1.0, object.transfer.w + (dispersive ? (channel - 1) * object.optics.z : 0));
+            float3 direction = refract(ray.direction, normal, front ? 1.0 / index : index);
+            float base = (index - 1) / (index + 1);
+            float fresnel = dot(direction, direction) < .5 ? 1 : base * base + (1 - base * base) * pow(1 - cosine, 5);
+            reflection += mask * glass * fresnel;
+            Ray transmitted;
+            transmitted.origin = surfacePoint - bias;
+            transmitted.direction = direction;
+            transmitted.energy = spectrum * glass * (1 - fresnel) * (.6 + .4 * object.color.rgb);
+            transmitted.depth = ray.depth + 1;
+            float3 energy = transmitted.energy;
+            if (count < 15 && max(energy.x, max(energy.y, energy.z)) >= .005) stack[count++] = transmitted;
         }
-        if (transmission > .02 && count < 9) {
-            Ray bounce;
-            bounce.origin = surfacePoint - bias;
-            bounce.direction = transmitted;
-            bounce.energy = ray.energy * transmission * (.6 + .4 * object.color.rgb);
-            bounce.depth = ray.depth + 1;
-            stack[count++] = bounce;
-        }
+        Ray reflected;
+        reflected.origin = surfacePoint + bias;
+        reflected.direction = reflect(ray.direction, normal);
+        reflected.energy = ray.energy * reflection;
+        reflected.depth = ray.depth + 1;
+        float3 energy = reflected.energy;
+        if (max(energy.x, max(energy.y, energy.z)) >= .005) stack[count++] = reflected;
     }
     return result;
 }

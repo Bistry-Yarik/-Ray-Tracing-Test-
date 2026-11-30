@@ -134,6 +134,7 @@ input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid
   background: transparent; color: var(--muted); font-size: 11px;
 }
 .remove-button:hover { color: #ff9f97; }
+.material .coordinates { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .transform { border-top: 1px solid var(--line); margin-top: 15px; padding-top: 14px; }
 .coordinates { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 9px; }
 .coordinates label { display: grid; gap: 4px; }
@@ -182,7 +183,7 @@ input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid
         </div>
         <div><button type="button" class="button secondary" id="move-tool" aria-pressed="false">E · Перемещение</button> <button type="button" class="button secondary" id="scale-tool" aria-pressed="false">Q · Масштаб</button></div>
       </div>
-      <div class="viewer-footer"><label for="bounce-limit">Максимальное количество рикошетов луча</label> <select id="bounce-limit"><option>0</option><option>1</option><option>2</option><option selected>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option></select></div>
+      <div class="viewer-footer"><label for="bounce-limit">Максимальное количество рикошетов луча</label> <input id="bounce-limit" type="number" min="0" step="1" value="3" inputmode="numeric"></div>
       <p id="wall-status" role="status" hidden></p>
       <button type="button" id="gpu-mode" class="button secondary" aria-pressed="false" disabled hidden>GPU · 1440p</button>
       <p id="gpu-status" role="status" hidden></p>
@@ -221,6 +222,10 @@ input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid
             <label for="transparency">Прозрачность</label><output for="transparency" id="transparency-value"></output>
             <input id="transparency" type="range" min="0" max="100" step="1">
           </div>
+          <div class="coordinates">
+            <label for="ior"><span>Коэффициент преломления</span><input id="ior" type="number" min="1" max="3" step="0.01"></label>
+            <label for="dispersion"><span>Дисперсия</span><input id="dispersion" type="number" min="0" max="0.3" step="0.01"></label>
+          </div>
           <div class="color-row">
             <label for="color">Цвет</label>
             <output id="color-value" for="color"></output>
@@ -253,21 +258,23 @@ precision highp float;
 precision highp int;
 
 const int MAX_OBJECTS = 54;
-const int MAX_DEPTH = 9;
-const int MAX_RAYS = 36;
+const int MAX_PENDING_RAYS = 16;
+// Work budget per pixel prevents mirror traps from stalling a frame.
+const int MAX_RAYS = 128;
 const float PI = 3.14159265359;
 const float EPSILON = 0.001;
 uniform vec3 uCamera;
 uniform mat3 uCameraBasis;
 uniform vec2 uResolution;
 uniform int uPanorama;
-uniform int uBounceLimit;
+uniform float uBounceLimit;
 uniform int uObjectCount;
 uniform vec4 uGeometry[MAX_OBJECTS];
 uniform vec3 uExtent[MAX_OBJECTS];
 uniform vec2 uClip[MAX_OBJECTS];
 uniform int uPick[MAX_OBJECTS];
 uniform vec4 uMaterial[MAX_OBJECTS];
+uniform vec2 uOptical[MAX_OBJECTS];
 uniform vec3 uOptics[MAX_OBJECTS]; // Shape (0 = sphere, 1 = box), emission, transmission.
 uniform int uLightCount;
 uniform int uLights[MAX_OBJECTS];
@@ -522,7 +529,7 @@ vec3 trace(vec3 origin, vec3 direction, out Hit firstHit) {
   if (firstHit.id == -2) return vec3(0.0);
 
   vec3 radiance = vec3(0.0);
-  Ray pending[MAX_DEPTH];
+  Ray pending[MAX_PENDING_RAYS];
   pending[0] = Ray(origin, direction, vec3(1.0), 0);
   int count = 1;
 
@@ -555,32 +562,39 @@ vec3 trace(vec3 origin, vec3 direction, out Hit firstHit) {
     if (diffuse > 0.0) {
       int sampleCount = ray.depth == 0 && uLightCount <= 4 ? 2 : 1;
       vec3 light = directLight(point, normal, hit.id, sampleCount);
-      if (ray.depth == 0 && uBounceLimit > 0) light += bouncedDiffuse(point, normal);
+      if (ray.depth == 0 && uBounceLimit > 0.0) light += bouncedDiffuse(point, normal);
       radiance += ray.weight * material.color * diffuse * light;
     }
 
     int depth = ray.depth + 1;
-    if (depth > uBounceLimit) continue;
+    if (float(depth) > uBounceLimit) continue;
     float transmission = (1.0 - material.reflection) * material.transparency;
     float cosine = clamp(-dot(ray.direction, normal), 0.0, 1.0);
-    vec3 refracted = refract(ray.direction, normal, entering ? 1.0 / 1.5 : 1.5);
-    float fresnel = dot(refracted, refracted) < 0.5 ? 1.0 : 0.04 + 0.96 * pow(1.0 - cosine, 5.0);
     vec3 bias = normal * (2.0 * EPSILON);
-    float reflectWeight = material.reflection + transmission * fresnel;
-    float transmitWeight = transmission * (1.0 - fresnel);
-    vec3 reflectionTint = mix(vec3(1.0), sqrt(material.color), 0.45 * (1.0 - material.transparency));
-    Ray stronger = Ray(point + bias, reflect(ray.direction, normal),
-                       ray.weight * reflectionTint * reflectWeight, depth);
-    Ray weaker = Ray(point - bias, refracted, ray.weight * glassTint(material.color) * transmitWeight, depth);
-
-    // Visit the more visible branch first when the ray budget is reached.
-    if (rayStrength(weaker) > rayStrength(stronger)) {
-      Ray swap = stronger;
-      stronger = weaker;
-      weaker = swap;
+    vec2 optical = uOptical[hit.id];
+    bool dispersive = optical.y > 0.0;
+    vec3 reflection = vec3(material.reflection);
+    vec3 tint = glassTint(material.color);
+    for (int channel = 0; channel < 3; ++channel) {
+      if (!dispersive && channel > 0) break;
+      vec3 mask = vec3(1.0);
+      if (dispersive) {
+        mask = vec3(0.0);
+        mask[channel] = 1.0;
+      }
+      if (rayStrength(Ray(point, ray.direction, ray.weight * mask, depth)) < 0.005 || transmission <= 0.0) continue;
+      float index = max(1.0, optical.x + (dispersive ? float(channel - 1) * optical.y : 0.0));
+      vec3 refracted = refract(ray.direction, normal, entering ? 1.0 / index : index);
+      float base = (index - 1.0) / (index + 1.0);
+      float fresnel = dot(refracted, refracted) < 0.5 ? 1.0
+        : base * base + (1.0 - base * base) * pow(1.0 - cosine, 5.0);
+      reflection += mask * transmission * fresnel;
+      Ray transmitted = Ray(point - bias, refracted, ray.weight * mask * tint * transmission * (1.0 - fresnel), depth);
+      if (count < MAX_PENDING_RAYS - 1 && rayStrength(transmitted) >= 0.005) pending[count++] = transmitted;
     }
-    if (rayStrength(weaker) >= 0.005) pending[count++] = weaker;
-    if (rayStrength(stronger) >= 0.005) pending[count++] = stronger;
+    vec3 reflectionTint = mix(vec3(1.0), sqrt(material.color), 0.45 * (1.0 - material.transparency));
+    Ray reflected = Ray(point + bias, reflect(ray.direction, normal), ray.weight * reflectionTint * reflection, depth);
+    if (rayStrength(reflected) >= 0.005) pending[count++] = reflected;
   }
   return min(radiance, vec3(25.0));
 }
@@ -660,6 +674,20 @@ const editorStatus = byId("editor-status");
 const positionInputs = ["x", "y", "z"].map((axis) => byId("position-" + axis));
 const sizeInput = byId("size");
 const colorInput = byId("color");
+const opticalInputs = [
+  { key: "ior", input: byId("ior"), initial: 1.5 },
+  { key: "dispersion", input: byId("dispersion"), initial: .04 },
+];
+for (const { key, input, initial } of opticalInputs) {
+  input.addEventListener("input", () => {
+    if (!selected || selected.portal || !input.validity.valid || !Number.isFinite(input.valueAsNumber)) return;
+    selected[key] = input.valueAsNumber;
+    updateMaterial();
+  });
+  input.addEventListener("change", () => {
+    if (selected) input.value = selected[key] ?? initial;
+  });
+}
 const sliders = ["reflection", "emission", "transparency"].map((key) => ({
   key, input: byId(key), output: byId(key + "-value"),
 }));
@@ -668,7 +696,18 @@ let nextId = 1;
 const desktopMode = document.documentElement.hasAttribute("data-desktop");
 const gpuButton = byId("gpu-mode");
 const bounceInput = byId("bounce-limit");
-bounceInput.addEventListener("change", scheduleFrame);
+let bounceLimit = 3;
+bounceInput.addEventListener("input", () => {
+  const value = bounceInput.valueAsNumber;
+  if (Number.isInteger(value) && value >= 0) {
+    bounceLimit = value;
+    scheduleFrame();
+  }
+});
+bounceInput.addEventListener("change", () => {
+  if (!Number.isInteger(bounceInput.valueAsNumber) || bounceInput.valueAsNumber < 0)
+    bounceInput.value = String(bounceLimit);
+});
 const gpuStatus = byId("gpu-status");
 let gpuMode = false;
 let sceneDirty = true;
@@ -811,6 +850,7 @@ function showProperties() {
     slider.input.value = selected[slider.key];
     slider.output.value = slider.input.value + "%";
   }
+  for (const { key, input, initial } of opticalInputs) input.value = selected[key] ?? initial;
   colorInput.value = selected.color;
   byId("color-value").value = "RGB " + rgbFromHex(selected.color).join(", ");
   for (const [axis, input] of positionInputs.entries()) {
@@ -1569,7 +1609,7 @@ function makeNativeRenderer() {
     const { right, up, forward } = cameraAxes();
     const request = {
       width: w, height: h, position: camera.position, right, up, forward, panorama,
-      bounceLimit: Number(bounceInput.value),
+      bounceLimit,
       selected: references.indexOf(selected),
       objects: geometryEntries.map((geometry, index) => {
         const object = geometry.reference;
@@ -1582,6 +1622,7 @@ function makeNativeRenderer() {
           reflection: (object.reflection || 0) / 100,
           glow: (object.emission || 0) / 100,
           glass: (object.transparency || 0) / 100,
+          ior: object.ior ?? 1.5, dispersion: object.dispersion ?? .04,
         };
       }),
     };
@@ -1671,7 +1712,8 @@ function makeSoftwareRenderer() {
 
   const intersect = (origin, direction, limit) => intersectSceneGeometry(entries, origin, direction, limit);
 
-  function shade(origin, direction, depth, first, lights) {
+  function shade(origin, direction, depth, first, lights, budget, spectrum = 7) {
+    if (budget.remaining-- <= 0) return [0, 0, 0];
     let hit = first;
     for (let hop = 0; hit?.object.portal && hop < 4; hop++) {
       const portal = hit.object;
@@ -1720,21 +1762,30 @@ function makeSoftwareRenderer() {
     }
     const color = object.rgb.map((value, axis) => value * (diffuse * lighting[axis] + object.emission / 25));
     if (!depth) return color;
-    const incidence = -dot(direction, normal);
-    const eta = entering ? 1 / 1.5 : 1.5;
-    const discriminant = 1 - eta * eta * (1 - incidence * incidence);
-    const fresnel = discriminant < 0 ? 1 : .04 + .96 * (1 - incidence) ** 5;
-    const reflection = mirror + glass * fresnel;
-    if (reflection > .05) {
-      const outgoing = add(direction, normal, 2 * incidence);
-      const reflected = shade(front, outgoing, depth - 1, intersect(front, outgoing), lights);
-      for (let i = 0; i < 3; i++) color[i] += reflection * reflected[i];
+    const incidence = clamp(-dot(direction, normal), 0, 1);
+    const reflection = [mirror, mirror, mirror];
+    const channels = (object.dispersion ?? .04) > 0 ? 3 : 1;
+    for (let channel = 0; channel < channels && glass > 0; channel++) {
+      const mask = channels === 1 ? spectrum : spectrum & (1 << channel);
+      if (!mask) continue;
+      const index = Math.max(1, (object.ior ?? 1.5) + (channels === 3 ? (channel - 1) * (object.dispersion ?? .04) : 0));
+      const eta = entering ? 1 / index : index;
+      const discriminant = 1 - eta * eta * (1 - incidence * incidence);
+      const base = ((index - 1) / (index + 1)) ** 2;
+      const fresnel = discriminant < 0 ? 1 : base + (1 - base) * (1 - incidence) ** 5;
+      for (let i = 0; i < 3; i++) if (mask & (1 << i)) reflection[i] += glass * fresnel;
+      const transmission = glass * (1 - fresnel);
+      if (transmission > .005) {
+        const back = add(point, normal, -.003);
+        const outgoing = add(direction.map(value => eta * value), normal, eta * incidence - Math.sqrt(discriminant));
+        const seen = shade(back, outgoing, depth - 1, intersect(back, outgoing), lights, budget, mask);
+        for (let i = 0; i < 3; i++) if (mask & (1 << i)) color[i] += transmission * seen[i] * (.6 + .4 * object.rgb[i]);
+      }
     }
-    if (glass * (1 - fresnel) > .02) {
-      const back = add(point, normal, -.003);
-      const outgoing = add(direction.map(value => eta * value), normal, eta * incidence - Math.sqrt(discriminant));
-      const transmitted = shade(back, outgoing, depth - 1, intersect(back, outgoing), lights);
-      for (let i = 0; i < 3; i++) color[i] += glass * (1 - fresnel) * transmitted[i] * (.6 + .4 * object.rgb[i]);
+    if (Math.max(...reflection) > .005) {
+      const outgoing = add(direction, normal, 2 * incidence);
+      const seen = shade(front, outgoing, depth - 1, intersect(front, outgoing), lights, budget, spectrum);
+      for (let i = 0; i < 3; i++) color[i] += reflection[i] * seen[i];
     }
     return color;
   }
@@ -1751,7 +1802,6 @@ function makeSoftwareRenderer() {
     const lights = entries.filter(object => object.emission > 0);
     const { right, up, forward } = cameraAxes();
     const { width, height, data } = image;
-    const bounceLimit = Number(bounceInput.value);
     for (let y = 0, pixel = 0; y < height; y++) {
       for (let x = 0; x < width; x++, pixel++) {
         const u = (x + .5) * 2 / width - 1, v = 1 - (y + .5) * 2 / height;
@@ -1761,7 +1811,7 @@ function makeSoftwareRenderer() {
           : unit(add(add(forward, right, u * .625 * width / height), up, v * .625));
         const hit = intersect(camera.position, direction);
         picks[pixel] = hit ? hit.i + 1 : 0;
-        const color = shade(camera.position, direction, bounceLimit, hit, lights);
+        const color = shade(camera.position, direction, bounceLimit, hit, lights, { remaining: 128 });
         for (let channel = 0; channel < 3; channel++) {
           const value = hit?.object.reference === selected ? .88 * color[channel] + .035 : color[channel];
           data[pixel * 4 + channel] = 255 * (value / (1 + value)) ** .45;
@@ -1805,7 +1855,7 @@ function makeRenderer() {
 
   const path = createProgram(pathSource, [
     "uCamera", "uCameraBasis", "uResolution", "uPanorama", "uBounceLimit", "uObjectCount", "uGeometry[0]", "uExtent[0]", "uClip[0]", "uPick[0]",
-    "uMaterial[0]", "uOptics[0]", "uLightCount", "uLights[0]", "uPortalCount", "uPortals[0]", "uRoundPortals[0]",
+    "uMaterial[0]", "uOptics[0]", "uOptical[0]", "uLightCount", "uLights[0]", "uPortalCount", "uPortals[0]", "uRoundPortals[0]",
   ]);
   const display = createProgram(displaySource, ["uImage", "uSurface", "uSelection", "uWallSelection"]);
   gl.deleteShader(vertex);
@@ -1879,6 +1929,7 @@ function makeRenderer() {
     const extents = new Float32Array(3 * capacity);
     const materials = new Float32Array(4 * capacity);
     const optics = new Float32Array(3 * capacity);
+    const optical = new Float32Array(2 * capacity);
     const lights = new Int32Array(capacity);
     let lightCount = 0;
     for (const [index, object] of sceneObjects.entries()) {
@@ -1889,6 +1940,7 @@ function makeRenderer() {
       extents.set(object.position.map((_, axis) => halfExtent(object, axis)), 3 * index);
       materials.set([...color, object.reflection / 100], 4 * index);
       optics.set([object.type === "box" ? 1 : 0, object.emission * 0.13, object.transparency / 100], 3 * index);
+      optical.set([object.ior ?? 1.5, object.dispersion ?? .04], 2 * index);
       if (object.emission > 0) lights[lightCount++] = index;
     }
 
@@ -1909,6 +1961,7 @@ function makeRenderer() {
     gl.uniform1iv(u["uPick[0]"], picks);
     gl.uniform4fv(u["uMaterial[0]"], materials);
     gl.uniform3fv(u["uOptics[0]"], optics);
+    gl.uniform2fv(u["uOptical[0]"], optical);
     gl.uniform1i(u.uLightCount, lightCount);
     gl.uniform1iv(u["uLights[0]"], lights);
   }
@@ -1925,7 +1978,7 @@ function makeRenderer() {
     gl.uniformMatrix3fv(u.uCameraBasis, false, [...right, ...up, ...forward]);
     gl.uniform2f(u.uResolution, targetWidth, targetHeight);
     gl.uniform1i(u.uPanorama, Number(panorama));
-    gl.uniform1i(u.uBounceLimit, Number(bounceInput.value));
+    gl.uniform1f(u.uBounceLimit, Math.min(bounceLimit, 128));
     gl.bindFramebuffer(gl.FRAMEBUFFER, framebuffer);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
 
