@@ -175,6 +175,7 @@ input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid
       <div class="viewer-footer">
         <div class="control-hint">
           <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><span>движение</span>
+          <span class="hint-divider"></span><kbd>ЛКМ</kbd><span>выбрать объект</span>
           <span class="hint-divider"></span><kbd>Esc</kbd><span>освободить мышь</span>
         </div>
         <button type="button" class="button capture" id="capture">Захватить мышь</button>
@@ -234,10 +235,8 @@ input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid
   <!-- WebGL shaders -->
   <script>
 const vertexSource = `#version 300 es
-out vec2 uv;
 void main() {
   vec2 vertex = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
-  uv = vertex;
   gl_Position = vec4(vertex * 2.0 - 1.0, 0.0, 1.0);
 }`;
 
@@ -267,7 +266,8 @@ uniform uint uFrame;
 uniform float uSampleWeight;
 uniform int uBounceLimit;
 uniform sampler2D uPrevious;
-out vec4 pixel;
+layout(location = 0) out vec4 pixel;
+layout(location = 1) out vec4 surface;
 
 struct Hit {
   float distance;
@@ -450,7 +450,8 @@ vec3 directLight(vec3 point, vec3 normal) {
   return visible * uMaterial[id].rgb * uOptics[id].y * factor;
 }
 
-vec3 trace(vec3 origin, vec3 direction) {
+vec3 trace(vec3 origin, vec3 direction, out Hit firstHit) {
+  firstHit = Hit(0.0, vec3(0.0), -2);
   vec3 radiance = vec3(0.0);
   vec3 throughput = vec3(1.0);
   bool specular = true;
@@ -458,6 +459,7 @@ vec3 trace(vec3 origin, vec3 direction) {
   for (int bounce = 0; bounce < 7; ++bounce) {
     if (bounce >= uBounceLimit) break;
     Hit hit = intersectScene(origin, direction, 100.0);
+    if (bounce == 0) firstHit = hit;
     if (hit.id == -2) break;
     vec3 point = origin + direction * hit.distance;
     Material material = surfaceMaterial(hit, point);
@@ -511,7 +513,10 @@ void main() {
   rng = (p.x * 1973u + p.y * 9277u + uFrame * 26699u) | 1u;
   vec2 jitter = vec2(random(), random()) - 0.5;
   vec2 uv = (gl_FragCoord.xy + jitter) * 2.0 / uResolution - 1.0;
-  vec3 sampleColor = trace(uCamera, cameraRay(uv));
+  Hit firstHit;
+  vec3 sampleColor = trace(uCamera, cameraRay(uv), firstHit);
+  // RGB stores the first surface normal. Alpha stores the object ID as one byte.
+  surface = vec4(firstHit.normal * 0.5 + 0.5, float(firstHit.id + 2) / 255.0);
   if (uSampleWeight < 1.0) {
     vec3 previous = texelFetch(uPrevious, ivec2(p), 0).rgb;
     sampleColor = mix(previous, sampleColor, uSampleWeight);
@@ -521,13 +526,55 @@ void main() {
 
 const displaySource = `#version 300 es
 precision highp float;
+precision highp int;
+
 uniform sampler2D uImage;
-in vec2 uv;
+uniform sampler2D uSurface;
+uniform float uDenoiseStrength;
+uniform float uSelection;
 out vec4 pixel;
+
+bool isSelected(float id) {
+  return abs(id - uSelection) < 0.5 / 255.0;
+}
+
 void main() {
-  vec3 color = texture(uImage, uv).rgb;
+  ivec2 position = ivec2(gl_FragCoord.xy);
+  ivec2 lastPixel = textureSize(uImage, 0) - 1;
+  vec3 center = texelFetch(uImage, position, 0).rgb;
+  vec4 centerSurface = texelFetch(uSurface, position, 0);
+  const vec3 luminance = vec3(0.2126, 0.7152, 0.0722);
+  float centerLight = dot(center, luminance);
+  vec3 total = center;
+  float totalWeight = 1.0;
+  bool nearSelection = false;
+
+  for (int y = -1; y <= 1; ++y) {
+    for (int x = -1; x <= 1; ++x) {
+      if (x == 0 && y == 0) continue;
+      ivec2 neighbor = clamp(position + ivec2(x, y), ivec2(0), lastPixel);
+      vec4 surface = texelFetch(uSurface, neighbor, 0);
+      nearSelection = nearSelection || isSelected(surface.a);
+      if (surface.a != centerSurface.a) continue;
+
+      vec3 normalDifference = surface.rgb - centerSurface.rgb;
+      float normalDelta = dot(normalDifference, normalDifference);
+      if (normalDelta > 0.08) continue;
+      vec3 color = texelFetch(uImage, neighbor, 0).rgb;
+      float light = dot(color, luminance);
+      float relativeGap = abs(light - centerLight) / (0.20 + max(light, centerLight));
+      float spatialWeight = (x == 0 || y == 0) ? 1.0 : 0.7;
+      float weight = spatialWeight / ((1.0 + 32.0 * normalDelta) * (1.0 + 2.0 * relativeGap));
+      total += weight * color;
+      totalWeight += weight;
+    }
+  }
+
+  vec3 color = mix(center, total / totalWeight, uDenoiseStrength);
   color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
-  pixel = vec4(pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+  color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
+  if (nearSelection && !isSelected(centerSurface.a)) color = mix(color, vec3(0.79, 0.98, 0.51), 0.9);
+  pixel = vec4(color, 1.0);
 }`;
   </script>
   <!-- Scene editor and renderer -->
@@ -597,16 +644,16 @@ function linearFromSrgb(channel) {
   return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
 }
 
-function cameraBasis() {
+function cameraAxes() {
   const sy = Math.sin(camera.yaw);
   const cy = Math.cos(camera.yaw);
   const sp = Math.sin(camera.pitch);
   const cp = Math.cos(camera.pitch);
-  return [
-    cy, 0, sy,             // Right
-    -sy * sp, cp, cy * sp, // Up
-    sy * cp, sp, -cy * cp, // Forward
-  ];
+  return {
+    right: [cy, 0, sy],
+    up: [-sy * sp, cp, cy * sp],
+    forward: [sy * cp, sp, -cy * cp],
+  };
 }
 
 function setStatus(element, message = "") {
@@ -724,13 +771,20 @@ for (const [axis, input] of positionInputs.entries()) {
 }
 sizeInput.addEventListener("change", () => changeTransform(sizeInput));
 
+function selectObject(object) {
+  if (!objects.includes(object)) return false;
+  if (selected === object) return true;
+  selected = object;
+  objectList.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+  objectList.querySelector('[data-id="' + object.id + '"]').setAttribute("aria-pressed", "true");
+  showProperties();
+  return true;
+}
+
 objectList.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-id]");
   if (!button) return;
-  selected = objects.find((object) => object.id === Number(button.dataset.id));
-  objectList.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
-  button.setAttribute("aria-pressed", "true");
-  showProperties();
+  selectObject(objects.find((object) => object.id === Number(button.dataset.id)));
 });
 
 function fitsAt(position, size) {
@@ -841,7 +895,14 @@ function togglePointer() {
 }
 
 captureButton.addEventListener("click", togglePointer);
-canvas.addEventListener("click", () => { if (!hasPointerLock()) togglePointer(); });
+canvas.addEventListener("click", (event) => {
+  if (!renderer) return;
+  const locked = hasPointerLock();
+  const bounds = canvas.getBoundingClientRect();
+  const x = locked ? 0.5 : (event.clientX - bounds.left) / bounds.width;
+  const y = locked ? 0.5 : (event.clientY - bounds.top) / bounds.height;
+  if (!selectObject(renderer.pick(x, y)) && !locked) togglePointer();
+});
 canvas.addEventListener("keydown", (event) => {
   if (!hasPointerLock() && event.code === "Enter") togglePointer();
 });
@@ -888,13 +949,13 @@ function moveCamera(delta) {
   const sideways = Number(keys.has("KeyD")) - Number(keys.has("KeyA"));
   if ((!forward && !sideways) || delta === 0) return false;
   const step = (3.25 * delta) / Math.hypot(forward, sideways);
-  const sy = Math.sin(camera.yaw);
-  const cy = Math.cos(camera.yaw);
-  const [x, y, z] = camera.position;
-  const nextX = clamp(x + step * (sy * forward + cy * sideways), ROOM_MIN[0] + 0.18, ROOM_MAX[0] - 0.18);
-  const nextZ = clamp(z + step * (-cy * forward + sy * sideways), ROOM_MIN[2] + 0.18, ROOM_MAX[2] - 0.18);
-  if (nextX === x && nextZ === z) return false;
-  camera.position = [nextX, y, nextZ];
+  const axes = cameraAxes();
+  const next = camera.position.map((value, axis) => {
+    const direction = forward * axes.forward[axis] + sideways * axes.right[axis];
+    return clamp(value + step * direction, ROOM_MIN[axis] + 0.18, ROOM_MAX[axis] - 0.18);
+  });
+  if (next.every((value, axis) => value === camera.position[axis])) return false;
+  camera.position = next;
   return true;
 }
 
@@ -928,12 +989,27 @@ function makeRenderer() {
     "uMaterial[0]", "uOptics[0]", "uLightCount", "uLights[0]", "uFrame", "uSampleWeight",
     "uBounceLimit", "uPrevious",
   ]);
-  const display = createProgram(displaySource, ["uImage"]);
+  const display = createProgram(displaySource, ["uImage", "uSurface", "uDenoiseStrength", "uSelection"]);
   gl.deleteShader(vertex);
   gl.bindVertexArray(gl.createVertexArray());
+  gl.disable(gl.DITHER); // Preserve the exact byte used for object picking.
   const format = gl.getExtension("EXT_color_buffer_float") ? gl.RGBA16F : gl.RGBA8;
   const elementType = format === gl.RGBA16F ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
-  const targets = [0, 1].map(() => ({ texture: gl.createTexture(), buffer: gl.createFramebuffer() }));
+  function createTexture() {
+    const texture = gl.createTexture();
+    gl.bindTexture(gl.TEXTURE_2D, texture);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+    return texture;
+  }
+
+  const targets = [0, 1].map(() => ({ texture: createTexture(), buffer: gl.createFramebuffer() }));
+  const surfaceTexture = createTexture();
+  const pickBytes = new Uint8Array(4);
+  let drawnObjects = [];
+  let latestBuffer = null;
   const maxSize = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
   const [maxWidth, maxHeight] = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
   let frameIndex = 0;
@@ -950,15 +1026,16 @@ function makeRenderer() {
     targetWidth = gl.drawingBufferWidth;
     targetHeight = gl.drawingBufferHeight;
     gl.viewport(0, 0, targetWidth, targetHeight);
+    latestBuffer = null;
+    gl.bindTexture(gl.TEXTURE_2D, surfaceTexture);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA8, targetWidth, targetHeight, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
     for (const { texture, buffer } of targets) {
       gl.bindTexture(gl.TEXTURE_2D, texture);
       gl.texImage2D(gl.TEXTURE_2D, 0, format, targetWidth, targetHeight, 0, gl.RGBA, elementType, null);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
-      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
       gl.bindFramebuffer(gl.FRAMEBUFFER, buffer);
       gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT1, gl.TEXTURE_2D, surfaceTexture, 0);
+      gl.drawBuffers([gl.COLOR_ATTACHMENT0, gl.COLOR_ATTACHMENT1]);
       if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
         throw new Error("Не удалось подготовить буфер трассировки WebGL 2.");
       }
@@ -996,10 +1073,12 @@ function makeRenderer() {
     gl.useProgram(path.program);
     if (sceneDirty) {
       uploadScene();
+      drawnObjects = objects.slice();
       sceneDirty = false;
     }
     gl.uniform3fv(u.uCamera, camera.position);
-    gl.uniformMatrix3fv(u.uCameraBasis, false, cameraBasis());
+    const { right, up, forward } = cameraAxes();
+    gl.uniformMatrix3fv(u.uCameraBasis, false, [...right, ...up, ...forward]);
     gl.uniform2f(u.uResolution, targetWidth, targetHeight);
     gl.uniform1i(u.uPanorama, Number(panorama));
     gl.uniform1ui(u.uFrame, frameIndex);
@@ -1014,12 +1093,30 @@ function makeRenderer() {
     gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     gl.useProgram(display.program);
     gl.uniform1i(display.uniforms.uImage, 0);
+    gl.uniform1i(display.uniforms.uSurface, 1);
+    gl.uniform1f(display.uniforms.uDenoiseStrength, 0.62 + 0.35 * Math.sqrt(sampleWeight));
+    gl.uniform1f(display.uniforms.uSelection, selected ? (objects.indexOf(selected) + 2) / 255 : -1);
+    gl.activeTexture(gl.TEXTURE1);
+    gl.bindTexture(gl.TEXTURE_2D, surfaceTexture);
+    gl.activeTexture(gl.TEXTURE0);
     gl.bindTexture(gl.TEXTURE_2D, current.texture);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    latestBuffer = current.buffer;
     frameIndex = (frameIndex + 1) >>> 0;
   }
 
-  return { resize, draw };
+  function pick(x, y) {
+    if (!latestBuffer || !Number.isFinite(x) || !Number.isFinite(y)) return null;
+    const column = clamp(Math.floor(x * targetWidth), 0, targetWidth - 1);
+    const row = clamp(Math.floor((1 - y) * targetHeight), 0, targetHeight - 1);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, latestBuffer);
+    gl.readBuffer(gl.COLOR_ATTACHMENT1);
+    gl.readPixels(column, row, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pickBytes);
+    gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
+    return drawnObjects[pickBytes[3] - 2] ?? null;
+  }
+
+  return { resize, draw, pick };
 }
 
 function drawFrame(now) {
