@@ -70,6 +70,8 @@ h1, h2, p { margin: 0; }
 canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
 canvas:focus-visible { outline-offset: -3px; }
 .viewer-footer button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+.viewer.gpu-1440 .stage { height: auto; aspect-ratio: 16 / 9; }
+.viewer.gpu-1440 #scene { position: absolute; inset: 0; }
 .software-canvas { position: absolute; inset: 0; pointer-events: none; }
 .gizmo { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
 .gizmo-line { position: absolute; top: 0; left: 0; height: 2px; transform-origin: left center; background: currentColor; }
@@ -181,6 +183,8 @@ input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid
         <div><button type="button" class="button secondary" id="move-tool" aria-pressed="false">E · Перемещение</button> <button type="button" class="button secondary" id="scale-tool" aria-pressed="false">Q · Масштаб</button></div>
       </div>
       <p id="wall-status" role="status" hidden></p>
+      <button type="button" id="gpu-mode" class="button secondary" aria-pressed="false" hidden>GPU · 1440p</button>
+      <p id="gpu-status" role="status" hidden></p>
       <p id="render-status" role="status" hidden></p>
       <p id="look-status" role="status" hidden></p>
     </section>
@@ -654,6 +658,15 @@ const sliders = ["reflection", "emission", "transparency"].map((key) => ({
 
 let nextId = 1;
 const desktopMode = document.documentElement.hasAttribute("data-desktop");
+const gpuButton = byId("gpu-mode");
+const gpuStatus = byId("gpu-status");
+let gpuMode = false;
+let gpuRenderer = null;
+let nextGPUFrameAt = 0;
+let gpuFrameStart = 0;
+let gpuFrames = 0;
+let gpuSubmitted = false;
+let lastGpuSubmission = 0;
 let sceneDirty = true;
 let camera = { ...START_CAMERA, position: [...START_CAMERA.position] };
 let panorama = false;
@@ -1323,6 +1336,7 @@ function makeNativeRenderer() {
         return response.arrayBuffer();
       })
       .then(bytes => {
+        if (!output.isConnected) return;
         if (bytes.byteLength !== pixels * 5) throw new Error("Неполный кадр.");
         if (output.width !== w || output.height !== h) {
           output.width = w;
@@ -1340,7 +1354,7 @@ function makeNativeRenderer() {
           movingPixels = clamp(movingPixels * clamp(30 / elapsed, .65, 1.2), 18000, 105000);
         }
       })
-      .catch(error => { failure = error; scheduleFrame(); })
+      .catch(error => { if (output.isConnected) { failure = error; scheduleFrame(); } })
       .finally(() => { pending = false; });
   }
 
@@ -1532,8 +1546,12 @@ function makeSoftwareRenderer() {
   } };
 }
 
-function makeRenderer() {
-  const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false });
+function makeRenderer(fast = false) {
+  const gl = canvas.getContext("webgl2", {
+    alpha: false, antialias: false, depth: false,
+    powerPreference: fast ? "high-performance" : "default",
+    failIfMajorPerformanceCaveat: fast,
+  });
   if (!gl) throw new Error("WebGL 2 недоступен. Откройте симулятор в браузере с поддержкой WebGL 2.");
 
   function compile(kind, source) {
@@ -1557,7 +1575,16 @@ function makeRenderer() {
     return { program, uniforms };
   }
 
-  const path = createProgram(pathSource, [
+  const source = fast ? pathSource
+    .replace("const int MAX_DEPTH = 6", "const int MAX_DEPTH = 4")
+    .replace("const int MAX_RAYS = 20", "const int MAX_RAYS = 7")
+    .replace("layer < 6", "layer < 3")
+    .replace("hop <= 6", "hop <= 3")
+    .replace("hop == 6", "hop == 3")
+    .replace("if (ray.depth == 0) light += bouncedDiffuse(point, normal);", "")
+    .replace("int sampleCount = ray.depth == 0 && uLightCount <= 4 ? 2 : 1;", "int sampleCount = 1;")
+    : pathSource;
+  const path = createProgram(source, [
     "uCamera", "uCameraBasis", "uResolution", "uPanorama", "uObjectCount", "uGeometry[0]", "uExtent[0]",
     "uMaterial[0]", "uOptics[0]", "uLightCount", "uLights[0]", "uPortalCount", "uPortals[0]", "uRoundPortals[0]",
   ]);
@@ -1608,6 +1635,9 @@ function makeRenderer() {
     canvas.height = height;
     targetWidth = gl.drawingBufferWidth;
     targetHeight = gl.drawingBufferHeight;
+    if (fast && (targetWidth !== 2560 || targetHeight !== 1440)) {
+      throw new Error("Видеодрайвер не выделил буфер 2560 × 1440.");
+    }
     gl.viewport(0, 0, targetWidth, targetHeight);
     hasFrame = false;
     gl.bindTexture(gl.TEXTURE_2D, surfaceTexture);
@@ -1707,6 +1737,54 @@ function makeRenderer() {
   return { resize, draw, pick, ready };
 }
 
+function useCPURenderer(message = "") {
+  stopFrame();
+  gpuMode = false;
+  gpuSubmitted = false;
+  viewer.classList.remove("gpu-1440");
+  gpuButton.setAttribute("aria-pressed", "false");
+  gpuButton.disabled = false;
+  setStatus(gpuStatus, message);
+  renderer = null;
+  startRenderer();
+}
+
+gpuButton.addEventListener("click", () => {
+  if (gpuMode) {
+    useCPURenderer();
+    canvas.focus({ preventScroll: true });
+    return;
+  }
+  stopFrame();
+  gpuButton.disabled = true;
+  setStatus(gpuStatus, "Подготовка GPU-режима…");
+  requestAnimationFrame(() => requestAnimationFrame(() => {
+    try {
+      gpuRenderer ??= makeRenderer(true);
+      document.querySelector(".software-canvas")?.remove();
+      renderer = gpuRenderer;
+      gpuMode = true;
+      nextGPUFrameAt = gpuFrameStart = gpuFrames = 0;
+      gpuSubmitted = false;
+      sceneDirty = true;
+      viewer.classList.add("gpu-1440");
+      viewer.classList.remove("failed");
+      gpuButton.setAttribute("aria-pressed", "true");
+      gpuButton.disabled = false;
+      setStatus(byId("scene-error"));
+      setStatus(byId("render-status"), "2560 × 1440 · цель 120 FPS");
+      setStatus(gpuStatus);
+      canvas.focus({ preventScroll: true });
+      scheduleFrame();
+    } catch (error) {
+      console.warn(error);
+      gpuButton.disabled = false;
+      setStatus(gpuStatus, "GPU-режим недоступен: " + error.message);
+      scheduleFrame();
+    }
+  }));
+});
+
 function drawFrame(now) {
   frameRequest = 0;
   const delta = lastFrame === null ? 0 : Math.min((now - lastFrame) / 1000, 0.05);
@@ -1724,18 +1802,42 @@ function drawFrame(now) {
 
   try {
     moveCamera(delta);
-    if (!renderer.ready()) { scheduleFrame(); return; }
-    renderer.resize(pixelWidth, pixelHeight);
+    if (!renderer.ready()) {
+      if (gpuMode && gpuSubmitted && now - lastGpuSubmission > 1600) {
+        useCPURenderer("GPU не успел завершить кадр. Включён программный режим.");
+      } else scheduleFrame();
+      return;
+    }
+    if (gpuMode) {
+      if (gpuSubmitted) {
+        gpuSubmitted = false;
+        if (!gpuFrameStart) gpuFrameStart = now;
+        else if (++gpuFrames && now - gpuFrameStart >= 500) {
+          const fps = Math.min(120, Math.round(1000 * gpuFrames / (now - gpuFrameStart)));
+          setStatus(byId("render-status"), "2560 × 1440 · " + fps + " FPS");
+          gpuFrames = 0;
+          gpuFrameStart = now;
+        }
+      }
+      if (now + 0.25 < nextGPUFrameAt) { scheduleFrame(); return; }
+      renderer.resize(2560, 1440);
+      nextGPUFrameAt = Math.max(now, nextGPUFrameAt + 1000 / 120);
+      lastGpuSubmission = now;
+      gpuSubmitted = true;
+    } else {
+      renderer.resize(pixelWidth, pixelHeight);
+    }
     renderer.draw();
     updateGizmo();
   } catch (error) {
-    if (document.querySelector(".software-canvas")) showRenderError(error);
+    if (gpuMode) useCPURenderer("GPU-режим остановлен: " + error.message);
+    else if (document.querySelector(".software-canvas")) showRenderError(error);
     else startSoftwareRenderer();
     return;
   }
 
   if (keys.size) scheduleFrame();
-  else lastFrame = null;
+  else { lastFrame = null; gpuFrameStart = gpuFrames = 0; }
 }
 
 function showRenderError(error) {
@@ -1751,6 +1853,11 @@ function showRenderError(error) {
 canvas.addEventListener("webglcontextlost", (event) => {
   event.preventDefault();
   stopLook();
+  if (desktopMode) {
+    gpuRenderer = null;
+    if (gpuMode) useCPURenderer("Потерян контекст GPU. Включён программный режим.");
+    return;
+  }
   stopFrame();
   renderer = null;
   gizmo.hidden = true;
@@ -1787,6 +1894,7 @@ function startRenderer() {
   }
 }
 
+gpuButton.hidden = !desktopMode;
 renderObjectList();
 showProperties();
 const canvasObserver = new ResizeObserver(([entry]) => {
