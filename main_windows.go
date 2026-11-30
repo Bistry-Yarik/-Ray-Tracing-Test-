@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bytes"
 	_ "embed"
 	"net"
 	"net/http"
@@ -40,6 +41,7 @@ func main() {
 		showError("Не удалось запустить локальную сцену Ray Lab.")
 		return
 	}
+	desktopScene := bytes.Replace(sceneHTML, []byte(`<html lang="ru">`), []byte(`<html lang="ru" data-desktop>`), 1)
 	server := &http.Server{
 		ReadHeaderTimeout: 5 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -50,7 +52,7 @@ func main() {
 			switch r.URL.Path {
 			case "/":
 				w.Header().Set("Content-Type", "text/html; charset=utf-8")
-				_, _ = w.Write(sceneHTML)
+				_, _ = w.Write(desktopScene)
 			case "/licenses.txt":
 				w.Header().Set("Content-Type", "text/plain; charset=utf-8")
 				_, _ = w.Write(notices)
@@ -64,11 +66,11 @@ func main() {
 
 	window := webview2.NewWithOptions(webview2.WebViewOptions{
 		AutoFocus: true,
-		DataPath:  filepath.Join(profile, "Ray Lab", "WebView2"),
+		DataPath:  filepath.Join(profile, "Ray Lab", "DesktopProfile"),
 		WindowOptions: webview2.WindowOptions{
 			Title:  "Ray Lab",
-			Width:  1200,
-			Height: 800,
+			Width:  960,
+			Height: 680,
 			Center: true,
 		},
 	})
