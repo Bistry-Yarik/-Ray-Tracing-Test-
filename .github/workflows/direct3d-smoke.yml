@@ -16,12 +16,13 @@ jobs:
       - name: Compile DXBC and draw a frame on Windows
         shell: pwsh
         run: |
-          (Get-Content d3d_windows.go -Raw).Replace('const hardwareDriver = 1','const hardwareDriver = 5') | Set-Content d3d_windows.go
           @'
           package main
           import "testing"
           func TestDirect3DFirstFrame(t *testing.T) {
-            r, err := newD3DRenderer()
+            device, err := createD3DDevice(nil, 5)
+            if err != nil { t.Fatal(err) }
+            r, err := initializeD3DRenderer(device)
             if err != nil { t.Fatal(err) }
             defer r.close()
             scene := renderScene{Width:17,Height:9,Position:vector{0,0,4},Forward:vector{0,0,-1},

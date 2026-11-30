@@ -171,8 +171,9 @@ float3 trace(float3 origin, float3 direction, Hit first) {
         float cosine = saturate(-dot(ray.direction, normal));
         float3 reflection = object.optics.x;
         bool dispersive = object.optics.z > 0;
-        [loop] for (int channel = 0; channel < 3; ++channel) {
-            if (!dispersive && channel > 0) break;
+        // FXC needs static channel indexes when writing a single RGB component.
+        [unroll] for (int channel = 0; channel < 3; ++channel) {
+            if (!dispersive && channel > 0) continue;
             float3 mask = 1;
             if (dispersive) { mask = 0; mask[channel] = 1; }
             float3 spectrum = ray.energy * mask;

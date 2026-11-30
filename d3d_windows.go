@@ -4,6 +4,7 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"syscall"
 	"unsafe"
@@ -107,23 +108,99 @@ func compileRayShaderWithFlags(flags uintptr) (*d3dObject, error) {
 	return code, nil
 }
 
-func newD3DRenderer() (*d3dRenderer, error) {
+type adapterDescription struct {
+	Name                                    [128]uint16
+	Vendor, Device, Subsystem, Revision     uint32
+	VideoMemory, SystemMemory, SharedMemory uintptr
+	LUIDLow                                 uint32
+	LUIDHigh                                int32
+	Flags                                   uint32
+}
+
+type selectedAdapter struct {
+	handle *d3dObject
+	desc   adapterDescription
+}
+
+func hardwareAdapters() []selectedAdapter {
+	createFactory := windows.NewLazySystemDLL("dxgi.dll").NewProc("CreateDXGIFactory1")
+	if createFactory.Find() != nil {
+		return nil
+	}
+	id := windows.GUID{Data1: 0x770aae78, Data2: 0xf26f, Data3: 0x4dba,
+		Data4: [8]byte{0xa8, 0x29, 0x25, 0x3c, 0x83, 0xd1, 0xb3, 0x87}}
+	var factory *d3dObject
+	result, _, _ := createFactory.Call(uintptr(unsafe.Pointer(&id)), uintptr(unsafe.Pointer(&factory)))
+	if int32(result) < 0 || factory == nil {
+		return nil
+	}
+	defer factory.release()
+	var adapters []selectedAdapter
+	for index := uintptr(0); index < 16; index++ {
+		var handle *d3dObject
+		// IDXGIFactory1::EnumAdapters1 and IDXGIAdapter1::GetDesc1.
+		if int32(factory.call(12, index, uintptr(unsafe.Pointer(&handle)))) < 0 || handle == nil {
+			break
+		}
+		var desc adapterDescription
+		if int32(handle.call(10, uintptr(unsafe.Pointer(&desc)))) < 0 || desc.Flags&2 != 0 {
+			handle.release()
+			continue
+		}
+		adapters = append(adapters, selectedAdapter{handle, desc})
+	}
+	sort.SliceStable(adapters, func(i, j int) bool {
+		return adapters[i].desc.VideoMemory > adapters[j].desc.VideoMemory
+	})
+	return adapters
+}
+
+func createD3DDevice(adapter *d3dObject, driver uintptr) (*d3dRenderer, error) {
 	r := new(d3dRenderer)
 	create := windows.NewLazySystemDLL("d3d11.dll").NewProc("D3D11CreateDevice")
 	if err := create.Find(); err != nil {
 		return nil, err
 	}
-	const hardwareDriver = 1
 	const sdkVersion = 7
-	featureLevel := uint32(0xb000)
-	var selectedLevel uint32
-	result, _, _ := create.Call(0, hardwareDriver, 0, 0, uintptr(unsafe.Pointer(&featureLevel)), 1,
-		sdkVersion, uintptr(unsafe.Pointer(&r.device)), uintptr(unsafe.Pointer(&selectedLevel)),
-		uintptr(unsafe.Pointer(&r.context)))
+	featureLevels := [...]uint32{0xb100, 0xb000}
+	result, _, _ := create.Call(uintptr(unsafe.Pointer(adapter)), driver, 0, 0,
+		uintptr(unsafe.Pointer(&featureLevels[0])), uintptr(len(featureLevels)),
+		sdkVersion, uintptr(unsafe.Pointer(&r.device)), 0, uintptr(unsafe.Pointer(&r.context)))
 	if err := d3dError("D3D11CreateDevice", result); err != nil {
 		r.close()
 		return nil, err
 	}
+	return r, nil
+}
+
+func newD3DRenderer() (*d3dRenderer, error) {
+	adapters := hardwareAdapters()
+	defer func() {
+		for _, adapter := range adapters {
+			adapter.handle.release()
+		}
+	}()
+	var r *d3dRenderer
+	var failures []error
+	for _, adapter := range adapters {
+		var err error
+		r, err = createD3DDevice(adapter.handle, 0) // D3D_DRIVER_TYPE_UNKNOWN with explicit adapter
+		if err == nil {
+			break
+		}
+		failures = append(failures, fmt.Errorf("%s: %w", windows.UTF16ToString(adapter.desc.Name[:]), err))
+	}
+	if r == nil {
+		var err error
+		r, err = createD3DDevice(nil, 1) // Default hardware adapter
+		if err != nil {
+			return nil, errors.Join(append(failures, err)...)
+		}
+	}
+	return initializeD3DRenderer(r)
+}
+
+func initializeD3DRenderer(r *d3dRenderer) (*d3dRenderer, error) {
 	code, err := compileRayShader()
 	if err != nil {
 		r.close()
