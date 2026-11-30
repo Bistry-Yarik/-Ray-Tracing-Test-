@@ -233,7 +233,7 @@ input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid
             <label for="position-x"><span>X</span><input id="position-x" type="number" step="0.01"></label>
             <label for="position-y"><span>Y</span><input id="position-y" type="number" step="0.01"></label>
             <label for="position-z"><span>Z</span><input id="position-z" type="number" step="0.01"></label>
-            <label for="size"><span>Размер</span><input id="size" type="number" min="0.2" max="2.45" step="0.01" title="Радиус сферы или половина стороны куба"></label>
+            <label for="size"><span>Размер</span><input id="size" type="number" min="0.05" step="0.01" title="Радиус сферы или половина стороны куба"></label>
           </div>
         </div>
       </section>
@@ -820,7 +820,13 @@ function showProperties() {
     input.max = rounded(ROOM_MAX[axis] - halfExtent(selected, axis));
     input.value = rounded(selected.position[axis]);
   }
-  if (!wall) sizeInput.value = rounded(Math.max(...selected.position.map((_, axis) => halfExtent(selected, axis))));
+  if (!wall) {
+    const extent = Math.max(...selected.position.map((_, axis) => halfExtent(selected, axis)));
+    const limit = selected.portal ? portalSizeLimit(selected)
+      : Math.min(...ROOM_MAX.map((max, axis) => (max - ROOM_MIN[axis]) / 2));
+    sizeInput.max = String(Math.max(extent, limit));
+    sizeInput.value = rounded(extent);
+  }
 }
 
 function rounded(value) {
@@ -860,11 +866,7 @@ function changeTransform(input, axis) {
   const value = input.valueAsNumber;
   if (Number.isFinite(value)) {
     if (selected.portal && axis === undefined) {
-      const partner = portals[portals.indexOf(selected) ^ 1];
-      const size = clamp(value, .2, Math.min(2.45, (ROOM_MAX[0]-ROOM_MIN[0])/2, (ROOM_MAX[1]-ROOM_MIN[1])/2));
-      selected.size = partner.size = size;
-      constrainPosition(selected);
-      constrainPosition(partner);
+      transformPortal(selected, selected.position, value);
       sceneDirty = true;
       showProperties();
       scheduleFrame();
@@ -879,7 +881,8 @@ function changeTransform(input, axis) {
     }
     const target = [...selected.position];
     const extent = [0, 1, 2].map(i => halfExtent(selected, i));
-    if (axis === undefined) extent.fill(clamp(rounded(value), 0.2, 2.45));
+    if (axis === undefined) extent.fill(clamp(rounded(value), MIN_EXTENT,
+      Math.min(...ROOM_MAX.map((max, i) => (max - ROOM_MIN[i]) / 2))));
     else target[axis] = rounded(value);
     transformObject(selected, target, extent);
     sceneDirty = true;
@@ -983,10 +986,170 @@ function objectPieces(object) {
 function renderGeometry() {
   return [...objects.flatMap(objectPieces), ...walls.map(w => ({ ...wallSlab(w), reference: w }))];
 }
+const MIN_EXTENT = 0.05;
+
+function portalSizeLimit(portal, position = portal.position) {
+  const partner = portals[portals.indexOf(portal) ^ 1];
+  return Math.min(...[position, partner.position].flatMap(point =>
+    [0, 1].flatMap(axis => [point[axis] - ROOM_MIN[axis], ROOM_MAX[axis] - point[axis]])));
+}
+
+function portalBlocked(position, size, shape, pieces) {
+  return pieces.some(piece => {
+    const [rx, ry, rz] = [0, 1, 2].map(axis => halfExtent(piece, axis));
+    const dz = position[2] - piece.position[2];
+    if (Math.abs(dz) > rz + .001) return false;
+    if (piece.clip && piece.clip[1] * (position[2] - piece.clip[0]) < -.001) return false;
+    const dx = Math.abs(position[0] - piece.position[0]);
+    const dy = Math.abs(position[1] - piece.position[1]);
+    const section = piece.type === "box" ? 1 : Math.sqrt(Math.max(0, 1 - (dz / rz) ** 2));
+    const nearX = Math.max(0, dx - rx * section);
+    const nearY = Math.max(0, dy - ry * section);
+    const round = shape === "round";
+    const overlap = round ? Math.hypot(nearX, nearY) : Math.max(nearX, nearY);
+    if (overlap > size + .001) return false;
+    const corner = Math.hypot(dx + rx, dy + ry);
+    const footprint = round
+      ? (piece.type === "box" ? corner : Math.min(corner, Math.hypot(dx, dy) + Math.max(rx, ry)))
+      : Math.max(dx + rx, dy + ry);
+    return footprint > size + .001;
+  });
+}
+
+function transformPortal(portal, requested, requestedSize = portal.size) {
+  const partner = portals[portals.indexOf(portal) ^ 1];
+  const old = portal.position;
+  const oldSize = portal.size;
+  const size = clamp(requestedSize, MIN_EXTENT, Math.max(MIN_EXTENT, portalSizeLimit(portal)));
+  const target = requested.map((value, axis) => {
+    const extent = axis === 2 ? .015 : size;
+    return clamp(value, ROOM_MIN[axis] + extent, ROOM_MAX[axis] - extent);
+  });
+  const pieces = objects.flatMap(objectPieces);
+  const interpolate = t => ({
+    position: old.map((value, axis) => value + t * (target[axis] - value)),
+    size: oldSize + t * (size - oldSize),
+  });
+  const blocked = t => {
+    const sample = interpolate(t);
+    return portalBlocked(sample.position, sample.size, portal.shape, pieces)
+      || (sample.size !== oldSize && portalBlocked(partner.position, sample.size, partner.shape, pieces));
+  };
+  const steps = Math.max(1, Math.ceil(Math.max(Math.abs(size - oldSize),
+    ...target.map((value, axis) => Math.abs(value - old[axis]))) / .025));
+  let last = 0;
+  let wasBlocked = blocked(0);
+  for (let step = 1; step <= steps; step++) {
+    const t = step / steps;
+    const collides = blocked(t);
+    if (collides && !wasBlocked) {
+      let end = t;
+      for (let iteration = 0; iteration < 12; iteration++) {
+        const mid = (last + end) / 2;
+        if (blocked(mid)) end = mid;
+        else last = mid;
+      }
+      break;
+    }
+    if (!collides) last = t;
+    wasBlocked = collides;
+  }
+  const result = last === 1 ? { position: target, size } : interpolate(last);
+  portal.position = result.position;
+  portal.size = partner.size = result.size;
+}
+
+function sceneRay(x, y, bounds) {
+  const { right, up, forward } = cameraAxes();
+  const yaw = (2 * x - 1) * Math.PI;
+  const pitch = (.5 - y) * Math.PI;
+  const direction = panorama
+    ? [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)]
+    : [(2 * x - 1) * .625 * bounds.width / bounds.height, (1 - 2 * y) * .625, 1];
+  return forward.map((value, axis) =>
+    value * direction[2] + right[axis] * direction[0] + up[axis] * direction[1]);
+}
+
+function pickBeyondPortal(gate, ray) {
+  if (Math.abs(ray[2]) < 1e-7) return null;
+  const geometries = [...renderGeometry(), ...portals.map(reference => ({ ...reference, reference }))]
+    .map(object => ({ ...object, extent: [0, 1, 2].map(axis => halfExtent(object, axis)) }));
+  let origin = camera.position;
+  let portal = gate;
+  for (let hop = 0; hop < 5; hop++) {
+    const t = (portal.position[2] - origin[2]) / ray[2];
+    if (t < 0) return null;
+    const point = origin.map((value, axis) => value + t * ray[axis]);
+    const x = Math.abs(point[0] - portal.position[0]), y = Math.abs(point[1] - portal.position[1]);
+    const edge = portal.shape === "round" ? Math.hypot(x, y) : Math.max(x, y);
+    if (edge >= portal.size * .94) return null;
+    const exit = portals[portals.indexOf(portal) ^ 1];
+    origin = point.map((value, axis) => value + exit.position[axis] - portal.position[axis] + ray[axis] * .003);
+    const hit = intersectSceneGeometry(geometries, origin, ray);
+    if (!hit) return null;
+    const object = hit.object.reference;
+    if (!object.portal) return objects.includes(object) ? object : null;
+    portal = object;
+  }
+  return null;
+}
+
+function intersectSceneGeometry(entries, origin, direction, limit = 100) {
+  const add = (a, b, scale) => a.map((v, i) => v + b[i] * scale);
+  const dot = (a, b) => a.reduce((sum, v, i) => sum + v * b[i], 0);
+  const unit = v => v.map(value => value / (Math.hypot(...v) || 1));
+  let hit = null;
+  for (const [i, object] of entries.entries()) {
+    const delta = add(origin, object.position, -1);
+    let t, localNormal;
+    const visible = distance => distance > .001 && (!object.clip || object.clip[1] * (origin[2] + direction[2] * distance - object.clip[0]) >= -.001);
+    if (object.portal) {
+      if (Math.abs(direction[2]) < .00001) continue;
+      t = -delta[2] / direction[2];
+      const [x, y] = add(delta, direction, t);
+      if ((object.shape === "round" ? Math.hypot(x, y) : Math.max(Math.abs(x), Math.abs(y))) > object.size) continue;
+    } else if (object.type === "box") {
+      let near = -Infinity, far = Infinity, nearAxis = 0, farAxis = 0;
+      for (let axis = 0; axis < 3; axis++) {
+        const e = object.extent[axis];
+        if (Math.abs(direction[axis]) < .00001) {
+          if (Math.abs(delta[axis]) > e) { near = Infinity; break; }
+          continue;
+        }
+        const a = (-e - delta[axis]) / direction[axis];
+        const b = (e - delta[axis]) / direction[axis];
+        const lo = Math.min(a, b), hi = Math.max(a, b);
+        if (lo > near) { near = lo; nearAxis = axis; }
+        if (hi < far) { far = hi; farAxis = axis; }
+      }
+      if (near > far) continue;
+      const first = visible(near);
+      t = first ? near : far;
+      const axis = first ? nearAxis : farAxis;
+      localNormal = [0, 0, 0];
+      localNormal[axis] = Math.sign(direction[axis]) * (first ? -1 : 1);
+    } else {
+      const q = delta.map((value, axis) => value / object.extent[axis]);
+      const d = direction.map((value, axis) => value / object.extent[axis]);
+      const a = dot(d, d), b = dot(q, d);
+      const disc = b * b - a * (dot(q, q) - 1);
+      if (disc < 0) continue;
+      const root = Math.sqrt(disc);
+      const near = (-b - root) / a;
+      t = visible(near) ? near : (-b + root) / a;
+      localNormal = unit(add(q, d, t).map((value, axis) => value / object.extent[axis]));
+    }
+    if (visible(t) && t < limit) {
+      limit = t;
+      hit = { object, i, t, normal: localNormal };
+    }
+  }
+  return hit;
+}
+
 function transformObject(object, target, extent) {
   if (object.portal) {
-    object.position = target;
-    constrainPosition(object);
+    transformPortal(object, target);
     return false;
   }
   const start = object.position;
@@ -1164,7 +1327,7 @@ function project(point, bounds, axes) {
 }
 
 function updateGizmo() {
-  gizmo.hidden = !selected || (selected.portal && tool === 1) || tool === null || !!look || !renderer;
+  gizmo.hidden = !selected || tool === null || !!look || !renderer;
   if (gizmo.hidden) return;
   const bounds = canvas.getBoundingClientRect();
   const axes = cameraAxes();
@@ -1179,6 +1342,7 @@ function updateGizmo() {
     const axis = index % 3;
     const sign = index < 3 ? 1 : -1;
     if (selected.axis !== undefined && (tool !== 0 || selected.axis !== axis)) return null;
+    if (selected.portal && tool === 1 && axis === 2) return null;
     const point = selected.position.map((value, index) => value + (index === axis ? sign * step : 0));
     const end = project(point, bounds, axes);
     if (!end) return null;
@@ -1240,15 +1404,10 @@ canvas.addEventListener("click", (event) => {
   const bounds = canvas.getBoundingClientRect();
   const x = (event.clientX - bounds.left) / bounds.width;
   const y = (event.clientY - bounds.top) / bounds.height;
-  const hit = renderer.pick(x, y);
+  let hit = renderer.pick(x, y);
+  const ray = sceneRay(x, y, bounds);
+  if (hit?.portal && !event.altKey) hit = pickBeyondPortal(hit, ray) ?? hit;
   if (hit?.axis !== undefined) {
-    const { right, up, forward } = cameraAxes();
-    const yaw = (2 * x - 1) * Math.PI;
-    const pitch = (0.5 - y) * Math.PI;
-    const direction = panorama
-      ? [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)]
-      : [(2 * x - 1) * 0.625 * bounds.width / bounds.height, (1 - 2 * y) * 0.625, 1];
-    const ray = forward.map((value, axis) => value * direction[2] + right[axis] * direction[0] + up[axis] * direction[1]);
     const distance = (hit.position[hit.axis] - camera.position[hit.axis]) / ray[hit.axis];
     if (Number.isFinite(distance) && distance >= 0) {
       hit.position = camera.position.map((value, axis) => axis === hit.axis ? hit.position[axis] : value + ray[axis] * distance);
@@ -1293,11 +1452,14 @@ window.addEventListener("pointermove", (event) => {
       target[drag.axis] += drag.sign * offset;
       if (transformObject(selected, target, drag.extent)) drag = null;
     }
+    else if (selected.portal) {
+      transformPortal(selected, selected.position, drag.extent[0] + offset);
+    }
     else {
       const axis = drag.axis;
       const fixed = drag.position[axis] - drag.sign * drag.extent[axis];
       const limit = (drag.sign > 0 ? ROOM_MAX[axis] - fixed : fixed - ROOM_MIN[axis]) / 2;
-      const extent = clamp(drag.extent[axis] + offset / 2, 0.2, limit);
+      const extent = clamp(drag.extent[axis] + offset / 2, MIN_EXTENT, limit);
       const size = [...drag.extent];
       const target = [...drag.position];
       size[axis] = extent;
@@ -1502,55 +1664,7 @@ function makeSoftwareRenderer() {
     picks = new Uint8Array(width * height);
   }
 
-  function intersect(origin, direction, limit = 100) {
-    let hit = null;
-    for (const [i, object] of entries.entries()) {
-      const delta = add(origin, object.position, -1);
-      let t, localNormal;
-      const visible = distance => distance > .001 && (!object.clip || object.clip[1] * (origin[2] + direction[2] * distance - object.clip[0]) >= -.001);
-      if (object.portal) {
-        if (Math.abs(direction[2]) < .00001) continue;
-        t = -delta[2] / direction[2];
-        const [x, y] = add(delta, direction, t);
-        if ((object.shape === "round" ? Math.hypot(x, y) : Math.max(Math.abs(x), Math.abs(y))) > object.size) continue;
-      } else if (object.type === "box") {
-        let near = -Infinity, far = Infinity, nearAxis = 0, farAxis = 0;
-        for (let axis = 0; axis < 3; axis++) {
-          const e = object.extent[axis];
-          if (Math.abs(direction[axis]) < .00001) {
-            if (Math.abs(delta[axis]) > e) { near = Infinity; break; }
-            continue;
-          }
-          const a = (-e - delta[axis]) / direction[axis];
-          const b = (e - delta[axis]) / direction[axis];
-          const lo = Math.min(a, b), hi = Math.max(a, b);
-          if (lo > near) { near = lo; nearAxis = axis; }
-          if (hi < far) { far = hi; farAxis = axis; }
-        }
-        if (near > far) continue;
-        const first = visible(near);
-        t = first ? near : far;
-        const axis = first ? nearAxis : farAxis;
-        localNormal = [0, 0, 0];
-        localNormal[axis] = Math.sign(direction[axis]) * (first ? -1 : 1);
-      } else {
-        const q = delta.map((value, axis) => value / object.extent[axis]);
-        const d = direction.map((value, axis) => value / object.extent[axis]);
-        const a = dot(d, d), b = dot(q, d);
-        const disc = b * b - a * (dot(q, q) - 1);
-        if (disc < 0) continue;
-        const root = Math.sqrt(disc);
-        const near = (-b - root) / a;
-        t = visible(near) ? near : (-b + root) / a;
-        localNormal = unit(add(q, d, t).map((value, axis) => value / object.extent[axis]));
-      }
-      if (visible(t) && t < limit) {
-        limit = t;
-        hit = { object, i, t, normal: localNormal };
-      }
-    }
-    return hit;
-  }
+  const intersect = (origin, direction, limit) => intersectSceneGeometry(entries, origin, direction, limit);
 
   function shade(origin, direction, depth, first, lights) {
     let hit = first;
