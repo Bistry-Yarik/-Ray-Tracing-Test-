@@ -2,6 +2,16 @@
 
 3D-симулятор света с трассировкой лучей в WebGL 2. Откройте `index.html` в браузере с поддержкой WebGL 2. Весь симулятор находится в этом файле, поэтому его можно открыть прямо из ZIP или сохранить отдельно.
 
+## Windows
+
+Скачайте `RayLab-Windows-x64.exe` из раздела [Releases](https://github.com/Bistry-Yarik/-Ray-Tracing-Test-/releases) и запустите двойным кликом. Приложению нужен Microsoft Edge WebView2 Runtime, который обычно уже установлен в Windows 10 и 11.
+
+Для сборки на Windows с Go 1.24 или новее:
+
+```powershell
+go build -trimpath -ldflags "-H windowsgui" -o RayLab-Windows-x64.exe .
+```
+
 ## Управление
 
 - Удерживайте ПКМ и двигайте мышью для поворота камеры. **WASD** перемещают камеру относительно направления взгляда.
