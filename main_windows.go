@@ -45,7 +45,15 @@ func main() {
 	server := &http.Server{
 		ReadHeaderTimeout: 5 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.Method != http.MethodGet || r.Host != listener.Addr().String() {
+			if r.Host != listener.Addr().String() {
+				http.NotFound(w, r)
+				return
+			}
+			if r.URL.Path == "/frame" {
+				serveNativeFrame(w, r)
+				return
+			}
+			if r.Method != http.MethodGet {
 				http.NotFound(w, r)
 				return
 			}

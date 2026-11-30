@@ -1,0 +1,340 @@
+package main
+
+import (
+	"encoding/json"
+	"math"
+	"net/http"
+	"runtime"
+	"sync"
+)
+
+type vector [3]float64
+
+func (a vector) add(b vector, k float64) vector {
+	return vector{a[0] + b[0]*k, a[1] + b[1]*k, a[2] + b[2]*k}
+}
+
+func (a vector) scale(k float64) vector {
+	return vector{a[0] * k, a[1] * k, a[2] * k}
+}
+
+func (a vector) dot(b vector) float64 {
+	return a[0]*b[0] + a[1]*b[1] + a[2]*b[2]
+}
+
+func (a vector) unit() vector {
+	return a.scale(1 / math.Sqrt(a.dot(a)))
+}
+
+type renderObject struct {
+	Position, Extent, Color vector
+	Shape                   int // 0: ellipsoid, 1: box, 2: square, 3: round
+	Partner                 int
+	Reflection, Glass, Glow float64
+}
+
+type renderScene struct {
+	Width, Height int
+	Position      vector
+	Right, Up     vector
+	Forward       vector
+	Panorama      bool
+	Selected      int
+	Objects       []renderObject
+	lights        []int
+}
+
+const rayBias = .002
+
+type rayHit struct {
+	t      float64
+	index  int
+	normal vector
+}
+
+func (s *renderScene) intersect(origin, direction vector, limit float64) rayHit {
+	hit := rayHit{t: limit, index: -1}
+	for i := range s.Objects {
+		o := &s.Objects[i]
+		local := origin.add(o.Position, -1)
+		var t float64
+		var normal vector
+		switch o.Shape {
+		case 2, 3:
+			if math.Abs(direction[2]) < 1e-8 {
+				continue
+			}
+			t = -local[2] / direction[2]
+			if t <= rayBias || t >= hit.t {
+				continue
+			}
+			x, y := local[0]+direction[0]*t, local[1]+direction[1]*t
+			if math.Abs(x) > o.Extent[0] || math.Abs(y) > o.Extent[1] ||
+				(o.Shape == 3 && x*x+y*y > o.Extent[0]*o.Extent[0]) {
+				continue
+			}
+		case 1:
+			near, far := -math.MaxFloat64, math.MaxFloat64
+			nearAxis, farAxis := 0, 0
+			for axis, d := range direction {
+				e, p := o.Extent[axis], local[axis]
+				if math.Abs(d) < 1e-8 {
+					if math.Abs(p) > e {
+						near = math.MaxFloat64
+						break
+					}
+					continue
+				}
+				lo, hi := (-e-p)/d, (e-p)/d
+				if lo > hi {
+					lo, hi = hi, lo
+				}
+				if lo > near {
+					near, nearAxis = lo, axis
+				}
+				if hi < far {
+					far, farAxis = hi, axis
+				}
+			}
+			if near > far {
+				continue
+			}
+			t, normal[nearAxis] = near, -math.Copysign(1, direction[nearAxis])
+			if t <= rayBias {
+				normal = vector{}
+				t, normal[farAxis] = far, math.Copysign(1, direction[farAxis])
+			}
+		default:
+			q, d := local, direction
+			for axis, e := range o.Extent {
+				q[axis] /= e
+				d[axis] /= e
+			}
+			a, b := d.dot(d), q.dot(d)
+			disc := b*b - a*(q.dot(q)-1)
+			if disc < 0 {
+				continue
+			}
+			root := math.Sqrt(disc)
+			t = (-b - root) / a
+			if t <= rayBias {
+				t = (-b + root) / a
+			}
+			if t <= rayBias || t >= hit.t {
+				continue
+			}
+			normal = q.add(d, t)
+			for axis, e := range o.Extent {
+				normal[axis] /= e
+			}
+			normal = normal.unit()
+		}
+		if t > rayBias && t < hit.t {
+			hit = rayHit{t, i, normal}
+		}
+	}
+	return hit
+}
+
+func (s *renderScene) lighting(point, normal vector, current int) vector {
+	var light vector
+	for _, index := range s.lights {
+		if index == current {
+			continue
+		}
+		lamp := &s.Objects[index]
+		for gate := -1; gate < len(s.Objects); gate++ {
+			var shift vector
+			if gate >= 0 {
+				entry := &s.Objects[gate]
+				if entry.Shape < 2 {
+					continue
+				}
+				shift = s.Objects[entry.Partner].Position.add(entry.Position, -1)
+			}
+			offset := lamp.Position.add(shift, -1).add(point, -1)
+			d2 := offset.dot(offset)
+			if d2 < rayBias {
+				continue
+			}
+			distance := math.Sqrt(d2)
+			direction := offset.scale(1 / distance)
+			cosine := normal.dot(direction)
+			if cosine <= 0 {
+				continue
+			}
+			hit := s.intersect(point, direction, distance)
+			if gate >= 0 {
+				if hit.index != gate {
+					continue
+				}
+				exit := point.add(direction, hit.t+2*rayBias).add(shift, 1)
+				hit = s.intersect(exit, direction, distance-hit.t-2*rayBias)
+			}
+			attenuation := 1.0
+			if hit.index >= 0 && hit.index != index {
+				obstacle := &s.Objects[hit.index]
+				if obstacle.Glass <= 0 {
+					continue
+				}
+				attenuation = obstacle.Glass * (1 - obstacle.Reflection)
+			}
+			size := max(lamp.Extent[0], lamp.Extent[1], lamp.Extent[2])
+			light = light.add(lamp.Color, 5*cosine*lamp.Glow*size*attenuation/(2+d2))
+		}
+	}
+	return light
+}
+
+func (s *renderScene) trace(origin, direction vector, hit rayHit, depth int) vector {
+	for hop := 0; hit.index >= 0 && s.Objects[hit.index].Shape >= 2; hop++ {
+		if hop >= 4 {
+			return vector{}
+		}
+		portal := &s.Objects[hit.index]
+		point := origin.add(direction, hit.t)
+		x, y := math.Abs(point[0]-portal.Position[0]), math.Abs(point[1]-portal.Position[1])
+		edge := max(x, y)
+		if portal.Shape == 3 {
+			edge = math.Hypot(x, y)
+		}
+		if edge > portal.Extent[0]*.95 {
+			return portal.Color
+		}
+		origin = point.add(s.Objects[portal.Partner].Position.add(portal.Position, -1), 1).add(direction, 2*rayBias)
+		hit = s.intersect(origin, direction, 100)
+	}
+	if hit.index < 0 {
+		return vector{}
+	}
+	o := &s.Objects[hit.index]
+	point := origin.add(direction, hit.t)
+	normal := hit.normal
+	eta := 1.0 / 1.5
+	if direction.dot(normal) > 0 {
+		normal = normal.scale(-1)
+		eta = 1.5
+	}
+	front := point.add(normal, 2*rayBias)
+	glass := (1 - o.Reflection) * o.Glass
+	diffuse := 1 - o.Reflection - glass
+	color := o.Color.scale(4 * o.Glow)
+	if diffuse > .001 {
+		light := s.lighting(front, normal, hit.index)
+		for axis := range color {
+			color[axis] += o.Color[axis] * diffuse * light[axis]
+		}
+	}
+	if depth == 0 {
+		return color
+	}
+	incidence := -direction.dot(normal)
+	d := 1 - eta*eta*(1-incidence*incidence)
+	fresnel := 1.0
+	if d >= 0 {
+		oneMinus := 1 - incidence
+		fresnel = .04 + .96*oneMinus*oneMinus*oneMinus*oneMinus*oneMinus
+	}
+	reflection := o.Reflection + glass*fresnel
+	if reflection > .06 {
+		out := direction.add(normal, 2*incidence)
+		color = color.add(s.trace(front, out, s.intersect(front, out, 100), depth-1), reflection)
+	}
+	transmission := glass * (1 - fresnel)
+	if transmission > .02 {
+		back := point.add(normal, -2*rayBias)
+		out := direction.scale(eta).add(normal, eta*incidence-math.Sqrt(d))
+		seen := s.trace(back, out, s.intersect(back, out, 100), depth-1)
+		for axis := range color {
+			color[axis] += transmission * seen[axis] * (.6 + .4*o.Color[axis])
+		}
+	}
+	return color
+}
+
+func renderFrame(s *renderScene) []byte {
+	s.lights = s.lights[:0]
+	for i, object := range s.Objects {
+		if object.Glow > 0 {
+			s.lights = append(s.lights, i)
+		}
+	}
+	pixels := s.Width * s.Height
+	frame := make([]byte, pixels*5)
+	workers := min(runtime.GOMAXPROCS(0), s.Height, 8)
+	var group sync.WaitGroup
+	group.Add(workers)
+	for worker := 0; worker < workers; worker++ {
+		go func(y0, y1 int) {
+			defer group.Done()
+			for y := y0; y < y1; y++ {
+				v := 1 - 2*(float64(y)+.5)/float64(s.Height)
+				for x := 0; x < s.Width; x++ {
+					u := 2*(float64(x)+.5)/float64(s.Width) - 1
+					var direction vector
+					if s.Panorama {
+						sy, cy := math.Sincos(u * math.Pi)
+						sp, cp := math.Sincos(v * math.Pi / 2)
+						direction = s.Forward.scale(cy*cp).add(s.Right, sy*cp).add(s.Up, sp)
+					} else {
+						direction = s.Forward.add(s.Right, .625*u*float64(s.Width)/float64(s.Height)).add(s.Up, .625*v).unit()
+					}
+					hit := s.intersect(s.Position, direction, 100)
+					color := s.trace(s.Position, direction, hit, 3)
+					pixel := y*s.Width + x
+					for channel, value := range color {
+						if hit.index == s.Selected && hit.index >= 0 {
+							value = .88*value + .035
+						}
+						frame[pixel*4+channel] = uint8(255 * math.Sqrt(value/(1+value)))
+					}
+					frame[pixel*4+3] = 255
+					frame[pixels*4+pixel] = uint8(hit.index + 1)
+				}
+			}
+		}(worker*s.Height/workers, (worker+1)*s.Height/workers)
+	}
+	group.Wait()
+	return frame
+}
+
+func (s *renderScene) valid() bool {
+	if s.Width < 1 || s.Width > 640 || s.Height < 1 || s.Height > 440 || len(s.Objects) > 36 {
+		return false
+	}
+	for _, o := range s.Objects {
+		if o.Shape < 0 || o.Shape > 3 || min(o.Extent[0], o.Extent[1], o.Extent[2]) < .005 ||
+			o.Reflection < 0 || o.Reflection > 1 || o.Glass < 0 || o.Glass > 1 || o.Glow < 0 || o.Glow > 1 ||
+			min(o.Color[0], o.Color[1], o.Color[2]) < 0 || max(o.Color[0], o.Color[1], o.Color[2]) > 1 {
+			return false
+		}
+		if o.Shape >= 2 && (o.Partner < 0 || o.Partner >= len(s.Objects) || s.Objects[o.Partner].Shape < 2) {
+			return false
+		}
+	}
+	return true
+}
+
+var nativeFrameSlot = make(chan struct{}, 1)
+
+func serveNativeFrame(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Origin") != "http://"+r.Host {
+		http.Error(w, "Invalid frame request", http.StatusForbidden)
+		return
+	}
+	var scene renderScene
+	if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 32768)).Decode(&scene); err != nil || !scene.valid() {
+		http.Error(w, "Invalid scene", http.StatusBadRequest)
+		return
+	}
+	select {
+	case nativeFrameSlot <- struct{}{}:
+		defer func() { <-nativeFrameSlot }()
+	default:
+		http.Error(w, "Busy", http.StatusServiceUnavailable)
+		return
+	}
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	_, _ = w.Write(renderFrame(&scene))
+}

@@ -1128,7 +1128,7 @@ function updateGizmo() {
     drag = { ...handles[axis], object: selected, position: [...selected.position],
       extent: selected.position.map((_, index) => halfExtent(selected, index)), tool, x: event.clientX, y: event.clientY, id: event.pointerId };
   });
-  button.addEventListener("lostpointercapture", () => { drag = null; });
+  button.addEventListener("lostpointercapture", () => { drag = null; scheduleFrame(); });
 });
 
 canvas.addEventListener("contextmenu", (event) => event.preventDefault());
@@ -1174,7 +1174,9 @@ canvas.addEventListener("click", (event) => {
 });
 
 function stopLook() {
+  const wasLooking = Boolean(look);
   look = null;
+  if (wasLooking) scheduleFrame();
   if (document.pointerLockElement === canvas) document.exitPointerLock();
 }
 
@@ -1227,7 +1229,7 @@ window.addEventListener("pointermove", (event) => {
 
 function endPointer(event) {
   if (look?.id === event.pointerId && (event.type === "pointercancel" || !(event.buttons & 2))) stopLook();
-  if (drag?.id === event.pointerId) drag = null;
+  if (drag?.id === event.pointerId) { drag = null; scheduleFrame(); }
 }
 window.addEventListener("pointerup", endPointer);
 window.addEventListener("pointercancel", endPointer);
@@ -1269,6 +1271,88 @@ function moveCamera(delta) {
     return clamp(value + step * direction, ROOM_MIN[axis] + 0.18, ROOM_MAX[axis] - 0.18);
   });
   camera.position = moveThroughPortal(camera.position, next);
+}
+
+function makeNativeRenderer() {
+  const output = document.createElement("canvas");
+  output.className = "software-canvas native-canvas";
+  output.setAttribute("aria-hidden", "true");
+  const context = output.getContext("2d", { alpha: false });
+  if (!context) throw new Error("Canvas 2D недоступен.");
+  canvas.after(output);
+
+  let width = 1, height = 1, pending = false, failure = null;
+  let selection = null, movingPixels = 48000, status = "";
+
+  function resize(w, h) {
+    width = w;
+    height = h;
+  }
+
+  function draw() {
+    const moving = Boolean(keys.size || look || drag);
+    const budget = moving ? movingPixels : 245000;
+    const scale = Math.min(1, Math.sqrt(budget / (width * height)), 640 / width, 440 / height);
+    const w = Math.max(1, Math.floor(width * scale)), h = Math.max(1, Math.floor(height * scale));
+    const pixels = w * h;
+    const references = [...objects, ...walls, ...portals];
+    const { right, up, forward } = cameraAxes();
+    const request = {
+      width: w, height: h, position: camera.position, right, up, forward, panorama,
+      selected: references.indexOf(selected),
+      objects: references.map((object, index) => {
+        const geometry = walls.includes(object) ? wallSlab(object) : object;
+        return {
+          position: geometry.position, extent: [0, 1, 2].map(i => halfExtent(geometry, i)),
+          color: rgbFromHex(object.color).map(linearFromSrgb),
+          shape: object.portal ? (object.shape === "round" ? 3 : 2) : Number(object.type === "box"),
+          partner: index < objects.length + walls.length ? -1
+            : objects.length + walls.length + (portals.indexOf(object) ^ 1),
+          reflection: (object.reflection || 0) / 100,
+          glow: (object.emission || 0) / 100,
+          glass: (object.transparency || 0) / 100,
+        };
+      }),
+    };
+    pending = true;
+    const start = performance.now();
+    fetch("/frame", { method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(request), signal: AbortSignal.timeout(8000) })
+      .then(response => {
+        if (!response.ok) throw new Error("Нативный рендерер: HTTP " + response.status);
+        return response.arrayBuffer();
+      })
+      .then(bytes => {
+        if (bytes.byteLength !== pixels * 5) throw new Error("Неполный кадр.");
+        if (output.width !== w || output.height !== h) {
+          output.width = w;
+          output.height = h;
+        }
+        context.putImageData(new ImageData(new Uint8ClampedArray(bytes, 0, pixels * 4), w, h), 0, 0);
+        selection = { w, h, references, picks: new Uint8Array(bytes, pixels * 4) };
+        const message = "Программный рендер · " + w + " × " + h;
+        if (message !== status) {
+          status = message;
+          setStatus(byId("render-status"), status);
+        }
+        if (moving) {
+          const elapsed = Math.max(1, performance.now() - start);
+          movingPixels = clamp(movingPixels * clamp(30 / elapsed, .65, 1.2), 18000, 105000);
+        }
+      })
+      .catch(error => { failure = error; scheduleFrame(); })
+      .finally(() => { pending = false; });
+  }
+
+  return { resize, draw, ready() {
+    if (failure) { output.remove(); throw failure; }
+    return !pending;
+  }, pick(x, y) {
+    if (!selection || x < 0 || y < 0 || x >= 1 || y >= 1) return null;
+    const { w, h, picks, references } = selection;
+    const id = picks[Math.floor(y * h) * w + Math.floor(x * w)] - 1;
+    return references[id] ?? null;
+  } };
 }
 
 function makeSoftwareRenderer() {
@@ -1639,10 +1723,9 @@ function drawFrame(now) {
     : Math.max(1, Math.round(bounds.bottom * pixelRatio) - Math.round(bounds.top * pixelRatio));
 
   try {
-    if (!renderer.ready()) { scheduleFrame(); return; }
     moveCamera(delta);
-    const scale = desktopMode ? Math.min(1, Math.sqrt(90000 / (pixelWidth * pixelHeight))) : 1;
-    renderer.resize(Math.max(1, Math.floor(pixelWidth * scale)), Math.max(1, Math.floor(pixelHeight * scale)));
+    if (!renderer.ready()) { scheduleFrame(); return; }
+    renderer.resize(pixelWidth, pixelHeight);
     renderer.draw();
     updateGizmo();
   } catch (error) {
@@ -1692,9 +1775,8 @@ function startSoftwareRenderer() {
 
 function startRenderer() {
   if (document.querySelector(".software-canvas")) return;
-  if (desktopMode) { startSoftwareRenderer(); return; }
   try {
-    renderer = makeRenderer();
+    renderer = desktopMode ? makeNativeRenderer() : makeRenderer();
     sceneDirty = true;
     viewer.classList.remove("failed");
     setStatus(byId("scene-error"));
