@@ -184,7 +184,7 @@ func packScene(s *renderScene) gpuScene {
 	data := gpuScene{
 		Frame: [4]uint32{uint32(s.Width), uint32(s.Height), uint32(len(s.Objects)), uint32(s.Selected + 1)},
 		Eye:   vector4(s.Position, 0), Right: vector4(s.Right, 0),
-		Up: vector4(s.Up, 0), Forward: vector4(s.Forward, 0),
+		Up: vector4(s.Up, 0), Forward: vector4(s.Forward, float32(s.bounceLimit())),
 	}
 	if s.Panorama {
 		data.Right[3] = 1

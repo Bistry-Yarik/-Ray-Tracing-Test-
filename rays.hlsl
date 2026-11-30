@@ -10,7 +10,7 @@ cbuffer Scene : register(b0) {
     float4 eye;
     float4 right; // w: panoramic projection
     float4 up;
-    float4 forward;
+    float4 forward; // w: maximum optical bounces
     Object objects[60];
 };
 RWBuffer<uint> pixels : register(u0);
@@ -130,14 +130,14 @@ struct Ray {
 };
 
 float3 trace(float3 origin, float3 direction, Hit first) {
-    Ray stack[4];
+    Ray stack[9];
     stack[0].origin = origin;
     stack[0].direction = direction;
     stack[0].energy = 1;
     stack[0].depth = 0;
     int count = 1;
     float3 result = 0;
-    [loop] for (int steps = 0; steps < 10 && count > 0; ++steps) {
+    [loop] for (int steps = 0; steps < 36 && count > 0; ++steps) {
         Ray ray = stack[--count];
         Hit hit = first;
         if (ray.depth != 0) hit = intersectScene(ray.origin, ray.direction, 100);
@@ -167,13 +167,13 @@ float3 trace(float3 origin, float3 direction, Hit first) {
         result += ray.energy * object.color.rgb * (4 * object.color.w);
         if (diffuse > .001)
             result += ray.energy * object.color.rgb * diffuse * lighting(surfacePoint + bias, normal, hit.id);
-        if (ray.depth >= 3) continue;
+        if (ray.depth >= (int)forward.w) continue;
         float cosine = saturate(-dot(ray.direction, normal));
         float3 transmitted = refract(ray.direction, normal, front ? (1.0 / 1.5) : 1.5);
         float fresnel = dot(transmitted, transmitted) < .5 ? 1 : .04 + .96 * pow(1 - cosine, 5);
         float reflection = object.optics.x + glass * fresnel;
         float transmission = glass * (1 - fresnel);
-        if (reflection > .06 && count < 4) {
+        if (reflection > .06 && count < 9) {
             Ray bounce;
             bounce.origin = surfacePoint + bias;
             bounce.direction = reflect(ray.direction, normal);
@@ -181,7 +181,7 @@ float3 trace(float3 origin, float3 direction, Hit first) {
             bounce.depth = ray.depth + 1;
             stack[count++] = bounce;
         }
-        if (transmission > .02 && count < 4) {
+        if (transmission > .02 && count < 9) {
             Ray bounce;
             bounce.origin = surfacePoint - bias;
             bounce.direction = transmitted;

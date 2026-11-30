@@ -40,6 +40,7 @@ func (o *renderObject) visibleHit(distance float64, origin, direction vector) bo
 }
 
 type renderScene struct {
+	BounceLimit   *int
 	Width, Height int
 	Position      vector
 	Right, Up     vector
@@ -258,7 +259,15 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth int) vec
 	return color
 }
 
+func (s *renderScene) bounceLimit() int {
+	if s.BounceLimit == nil {
+		return 3
+	}
+	return *s.BounceLimit
+}
+
 func renderFrame(s *renderScene) []byte {
+	depth := s.bounceLimit()
 	s.lights = s.lights[:0]
 	for i, object := range s.Objects {
 		if object.Glow > 0 {
@@ -286,7 +295,7 @@ func renderFrame(s *renderScene) []byte {
 						direction = s.Forward.add(s.Right, .625*u*float64(s.Width)/float64(s.Height)).add(s.Up, .625*v).unit()
 					}
 					hit := s.intersect(s.Position, direction, 100)
-					color := s.trace(s.Position, direction, hit, 3)
+					color := s.trace(s.Position, direction, hit, depth)
 					pick := 0
 					if hit.index >= 0 {
 						pick = s.Objects[hit.index].Pick
@@ -312,6 +321,9 @@ func renderFrame(s *renderScene) []byte {
 }
 
 func (s *renderScene) valid() bool {
+	if depth := s.bounceLimit(); depth < 0 || depth > 8 {
+		return false
+	}
 	if s.Width < 1 || s.Width > 2560 || s.Height < 1 || s.Height > 1440 || len(s.Objects) > 60 {
 		return false
 	}
