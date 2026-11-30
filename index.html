@@ -5,9 +5,149 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="color-scheme" content="dark">
   <title>Ray Lab — 3D-симулятор света</title>
-  <link rel="stylesheet" href="style.css">
-  <script defer src="shaders.js"></script>
-  <script defer src="app.js"></script>
+  <style>
+* { box-sizing: border-box; }
+:root {
+  font-family: Inter, system-ui, sans-serif;
+  color: #edeef0;
+  background: #0c0e11;
+  --panel: #14171c;
+  --surface: #1c2027;
+  --line: #292d35;
+  --muted: #a8aeb9;
+  --accent: #c9fb83;
+  --accent-text: #1b2710;
+}
+body { margin: 0; min-width: 280px; }
+button, input, select { font: inherit; }
+button, select, input[type="range"], input[type="color"] { cursor: pointer; }
+button:focus-visible, select:focus-visible, input:focus-visible, canvas:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
+}
+button:disabled { cursor: default; opacity: .45; }
+[hidden] { display: none !important; }
+h1, h2, p { margin: 0; }
+.topbar {
+  display: flex; justify-content: space-between; align-items: center; gap: 16px;
+  padding: 18px clamp(16px, 4vw, 60px);
+  border-bottom: 1px solid var(--line);
+}
+.brand { display: flex; align-items: center; gap: 12px; }
+.brand-mark {
+  display: grid; place-items: center; width: 40px; height: 40px; border-radius: 11px;
+  background: var(--accent); color: var(--accent-text); font-size: 29px; font-weight: 650;
+}
+.brand h1 { font-size: 19px; line-height: 1.2; letter-spacing: -.035em; }
+.brand p { color: var(--muted); font-size: 12px; margin-top: 2px; }
+.workspace {
+  max-width: 1640px; margin: auto; padding: 24px clamp(16px, 4vw, 60px);
+  display: grid; grid-template-columns: minmax(0, 1fr) minmax(255px, 310px);
+  align-items: start; gap: 20px;
+}
+.viewer, .panel { border: 1px solid var(--line); border-radius: 15px; background: var(--panel); }
+.viewer { overflow: hidden; }
+.viewer-bar, .viewer-footer, .panel-title {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+}
+.viewer-bar, .viewer-footer { padding: 12px 16px; }
+.viewer-title { font-size: 14px; font-weight: 650; display: inline-flex; align-items: center; gap: 8px; }
+.indicator { width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
+.viewer.failed .indicator { background: #fc9e95; }
+.view-switch {
+  display: flex; gap: 2px; padding: 3px; border: 1px solid var(--line); border-radius: 8px;
+  background: #101216;
+}
+.view-switch button {
+  padding: 5px 9px; background: transparent; border: 0; border-radius: 5px;
+  color: var(--muted); font-size: 12px;
+}
+.view-switch button[aria-pressed="true"] { background: #2b3039; color: #fff; }
+.stage {
+  position: relative; background: #080b10; height: clamp(280px, calc(100dvh - 240px), 850px);
+  border-block: 1px solid var(--line);
+}
+canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
+canvas:focus-visible { outline-offset: -3px; }
+.reticle {
+  display: none; pointer-events: none; position: absolute; top: 50%; left: 50%;
+  width: 7px; height: 7px; transform: translate(-50%, -50%); border-radius: 100%;
+  border: 1px solid white; box-shadow: 0 0 2px black, inset 0 0 2px black;
+}
+.viewer.locked .reticle { display: block; }
+.scene-error { position: absolute; inset: 0; display: grid; place-content: center; padding: 24px; text-align: center; }
+.viewer-footer { flex-wrap: wrap; }
+.control-hint { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; color: var(--muted); font-size: 12px; }
+.control-hint span:not(.hint-divider) { margin-left: 4px; }
+.hint-divider { width: 1px; height: 15px; margin: 0 6px; background: var(--line); }
+kbd {
+  background: var(--surface); border: 1px solid #343945; border-radius: 5px;
+  padding: 3px 4px; min-width: 20px; text-align: center; color: #dce0e6; font-size: 11px;
+}
+.button {
+  border: 1px solid transparent; border-radius: 8px; padding: 8px 11px;
+  color: #eceef1; font-size: 12px; font-weight: 650; background: var(--surface);
+}
+.button:hover:not(:disabled) { filter: brightness(1.13); }
+.secondary { border-color: var(--line); }
+.capture { border-color: #405032; color: var(--accent); background: #252e22; }
+.primary { background: var(--accent); color: var(--accent-text); white-space: nowrap; }
+.primary span { margin-right: 3px; font-size: 15px; line-height: 1; }
+.sidebar { display: grid; gap: 16px; }
+.panel { padding: 15px; }
+.panel h2 { font-size: 14px; font-weight: 650; }
+.count { font: 12px ui-monospace, monospace; color: var(--muted); }
+.objects {
+  list-style: none; padding: 2px; margin: 10px -2px 12px;
+  display: grid; gap: 3px; max-height: 164px; overflow: auto;
+}
+.objects button {
+  width: 100%; display: flex; align-items: center; gap: 9px;
+  border: 1px solid transparent; border-radius: 7px; padding: 7px 8px;
+  background: transparent; color: var(--muted); text-align: left; font-size: 13px;
+}
+.objects button:hover { background: #1d2229; }
+.objects button[aria-pressed="true"] { background: #253020; border-color: #3c5132; color: #edf6e6; }
+.object-shape { flex: none; width: 12px; height: 12px; border-radius: 3px; }
+.object-shape.sphere { border-radius: 50%; }
+.objects .object-light { margin-left: auto; color: var(--accent); font-size: 12px; }
+.creation { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; }
+select, input[type="number"] {
+  min-width: 0; color: #eee; background: var(--surface);
+  border: 1px solid var(--line); border-radius: 8px; padding: 8px; font-size: 12px;
+}
+.material { display: grid; gap: 14px; margin-top: 14px; }
+.slider, .color-row { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 7px; }
+.material label, .coordinates label { color: var(--muted); font-size: 12px; }
+output { color: #e2e6ed; font: 11px ui-monospace, monospace; }
+input[type="range"] {
+  grid-column: 1 / -1; width: 100%; margin: 0; height: 14px; accent-color: var(--accent);
+}
+.color-row { grid-template-columns: 1fr auto auto; }
+input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid var(--line); border-radius: 5px; background: var(--surface); }
+.remove-button {
+  border: 1px solid var(--line); border-radius: 7px; padding: 5px 7px;
+  background: transparent; color: var(--muted); font-size: 11px;
+}
+.remove-button:hover { color: #ff9f97; }
+.transform { border-top: 1px solid var(--line); margin-top: 15px; padding-top: 14px; }
+.coordinates { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 9px; }
+.coordinates label { display: grid; gap: 4px; }
+.coordinates input { width: 100%; padding: 6px; }
+.editor-status, .input-status { color: #ffb8a6; font-size: 12px; line-height: 1.45; margin-top: 8px; }
+.input-status { margin: 0 16px 12px; }
+.sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+@media (max-width: 820px) {
+  .workspace { grid-template-columns: minmax(0, 1fr); }
+  .sidebar { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .stage { height: clamp(240px, 56vw, 530px); }
+}
+@media (max-width: 525px) {
+  .sidebar { grid-template-columns: minmax(0, 1fr); }
+  .workspace { padding-top: 12px; gap: 12px; }
+  .topbar, .viewer-bar, .viewer-footer { padding-inline: 11px; }
+}
+  </style>
 </head>
 <body>
   <header class="topbar">
@@ -91,5 +231,847 @@
       </section>
     </aside>
   </main>
+  <!-- WebGL shaders -->
+  <script>
+const vertexSource = `#version 300 es
+out vec2 uv;
+void main() {
+  vec2 vertex = vec2(float((gl_VertexID << 1) & 2), float(gl_VertexID & 2));
+  uv = vertex;
+  gl_Position = vec4(vertex * 2.0 - 1.0, 0.0, 1.0);
+}`;
+
+const pathSource = `#version 300 es
+precision highp float;
+precision highp int;
+
+const int MAX_OBJECTS = 24;
+const float PI = 3.14159265359;
+const float EPSILON = 0.001;
+const vec3 ROOM_MIN = vec3(-5.0, 0.0, -6.0);
+const vec3 ROOM_MAX = vec3( 5.0, 5.0,  6.0);
+const vec3 ROOM_CENTER = (ROOM_MIN + ROOM_MAX) * 0.5;
+const vec3 ROOM_HALF = (ROOM_MAX - ROOM_MIN) * 0.5;
+
+uniform vec3 uCamera;
+uniform mat3 uCameraBasis;
+uniform vec2 uResolution;
+uniform int uPanorama;
+uniform int uObjectCount;
+uniform vec4 uGeometry[MAX_OBJECTS];
+uniform vec4 uMaterial[MAX_OBJECTS];
+uniform vec3 uOptics[MAX_OBJECTS]; // Shape (0 = sphere, 1 = box), emission, transmission.
+uniform int uLightCount;
+uniform int uLights[MAX_OBJECTS];
+uniform int uFrame;
+uniform int uBounceLimit;
+uniform sampler2D uPrevious;
+out vec4 pixel;
+
+struct Hit {
+  float distance;
+  vec3 normal;
+  int id; // -2 = miss, -1 = room, otherwise the index of an object.
+};
+
+struct Material {
+  vec3 color;
+  float reflection;
+  float emission;
+  float transparency;
+};
+
+struct LightSample {
+  vec3 point;
+  vec3 normal;
+  float area;
+};
+
+uint rng;
+
+float random() {
+  rng = rng * 747796405u + 2891336453u;
+  uint word = ((rng >> ((rng >> 28u) + 4u)) ^ rng) * 277803737u;
+  return float(((word >> 22u) ^ word) >> 8u) * (1.0 / 16777216.0);
+}
+
+vec2 boxDistances(vec3 localOrigin, vec3 direction, vec3 halfExtent) {
+  vec3 signDirection = mix(vec3(-1.0), vec3(1.0), greaterThanEqual(direction, vec3(0.0)));
+  vec3 inverse = signDirection / max(abs(direction), vec3(1e-7));
+  vec3 a = (-halfExtent - localOrigin) * inverse;
+  vec3 b = (halfExtent - localOrigin) * inverse;
+  vec3 near = min(a, b);
+  vec3 far = max(a, b);
+  return vec2(max(near.x, max(near.y, near.z)), min(far.x, min(far.y, far.z)));
+}
+
+vec3 boxNormal(vec3 localPoint, vec3 halfExtent) {
+  vec3 p = localPoint / halfExtent;
+  vec3 a = abs(p);
+  if (a.x >= a.y && a.x >= a.z) return vec3(sign(p.x), 0.0, 0.0);
+  if (a.y >= a.z) return vec3(0.0, sign(p.y), 0.0);
+  return vec3(0.0, 0.0, sign(p.z));
+}
+
+Hit intersectScene(vec3 origin, vec3 direction, float limit) {
+  Hit hit = Hit(limit, vec3(0.0), -2);
+  vec2 room = boxDistances(origin - ROOM_CENTER, direction, ROOM_HALF);
+  if (room.y > EPSILON && room.y < limit) {
+    vec3 point = origin + direction * room.y;
+    hit = Hit(room.y, -boxNormal(point - ROOM_CENTER, ROOM_HALF), -1);
+  }
+
+  for (int id = 0; id < MAX_OBJECTS; ++id) {
+    if (id >= uObjectCount) break;
+    vec4 geometry = uGeometry[id];
+    vec3 localOrigin = origin - geometry.xyz;
+    vec2 distances;
+    bool box = uOptics[id].x > 0.5;
+    if (box) {
+      distances = boxDistances(localOrigin, direction, vec3(geometry.w));
+      if (distances.x > distances.y) continue;
+    } else {
+      float projection = dot(localOrigin, direction);
+      float discriminant = projection * projection - dot(localOrigin, localOrigin) + geometry.w * geometry.w;
+      if (discriminant < 0.0) continue;
+      float root = sqrt(discriminant);
+      distances = vec2(-projection - root, -projection + root);
+    }
+    float distance = distances.x > EPSILON ? distances.x : distances.y;
+    if (distance <= EPSILON || distance >= hit.distance) continue;
+    vec3 localPoint = localOrigin + direction * distance;
+    vec3 normal = box ? boxNormal(localPoint, vec3(geometry.w)) : normalize(localPoint);
+    hit = Hit(distance, normal, id);
+  }
+  return hit;
+}
+
+Material surfaceMaterial(Hit hit, vec3 point) {
+  if (hit.id >= 0) {
+    vec4 material = uMaterial[hit.id];
+    vec3 optics = uOptics[hit.id];
+    return Material(material.rgb, material.a, optics.y, optics.z);
+  }
+
+  vec3 color = vec3(0.52, 0.54, 0.57);
+  float reflection = 0.04;
+  if (hit.normal.y > 0.5) {
+    vec2 tile = abs(fract(point.xz * 0.5 + 0.5) - 0.5);
+    float seam = smoothstep(0.485, 0.499, max(tile.x, tile.y));
+    float checker = mod(floor(point.x * 0.5 + 0.5) + floor(point.z * 0.5 + 0.5), 2.0);
+    color = vec3(0.34, 0.37, 0.42) * mix(mix(0.79, 1.0, checker), 0.51, seam);
+    reflection = 0.22;
+  } else if (hit.normal.x > 0.5) {
+    color = vec3(0.53, 0.16, 0.075);
+  } else if (hit.normal.x < -0.5) {
+    color = vec3(0.055, 0.32, 0.39);
+  } else if (abs(hit.normal.z) > 0.5) {
+    float seam = smoothstep(0.485, 0.499, abs(fract(point.y * 1.1) - 0.5));
+    color *= mix(1.0, 0.81, seam);
+  }
+  return Material(color, reflection, 0.0, 0.0);
+}
+
+vec3 cosineHemisphere(vec3 normal) {
+  float radiusSquared = random();
+  float angle = 2.0 * PI * random();
+  vec3 tangent = normalize(cross(abs(normal.y) < 0.99 ? vec3(0, 1, 0) : vec3(1, 0, 0), normal));
+  vec3 bitangent = cross(normal, tangent);
+  return tangent * (cos(angle) * sqrt(radiusSquared)) + bitangent * (sin(angle) * sqrt(radiusSquared))
+       + normal * sqrt(1.0 - radiusSquared);
+}
+
+LightSample sampleLight(int id) {
+  vec4 geometry = uGeometry[id];
+  float radius = geometry.w;
+  if (uOptics[id].x < 0.5) {
+    float z = 2.0 * random() - 1.0;
+    float angle = 2.0 * PI * random();
+    float xy = sqrt(1.0 - z * z);
+    vec3 normal = vec3(xy * cos(angle), xy * sin(angle), z);
+    return LightSample(geometry.xyz + radius * normal, normal, 4.0 * PI * radius * radius);
+  }
+
+  int face = int(random() * 6.0);
+  float side = face % 2 == 0 ? 1.0 : -1.0;
+  vec2 uv = vec2(random(), random()) * 2.0 - 1.0;
+  vec3 offset;
+  vec3 normal;
+  if (face < 2) {
+    offset = vec3(side, uv.x, uv.y);
+    normal = vec3(side, 0, 0);
+  } else if (face < 4) {
+    offset = vec3(uv.x, side, uv.y);
+    normal = vec3(0, side, 0);
+  } else {
+    offset = vec3(uv, side);
+    normal = vec3(0, 0, side);
+  }
+  return LightSample(geometry.xyz + radius * offset, normal, 24.0 * radius * radius);
+}
+
+vec3 glassTint(vec3 color) {
+  return sqrt(mix(vec3(1.0), color, 0.65));
+}
+
+// Direct-light visibility uses straight shadow rays with colored transmission.
+vec3 lightVisibility(vec3 origin, vec3 direction, float remaining) {
+  vec3 transmission = vec3(1.0);
+  for (int layer = 0; layer < 6; ++layer) {
+    if (remaining <= 3.0 * EPSILON) return transmission;
+    Hit hit = intersectScene(origin, direction, remaining - 3.0 * EPSILON);
+    if (hit.id == -2) return transmission;
+    if (hit.id < 0) return vec3(0.0);
+    float crossing = (1.0 - uMaterial[hit.id].a) * uOptics[hit.id].z;
+    if (crossing < 0.005) return vec3(0.0);
+    transmission *= crossing * glassTint(uMaterial[hit.id].rgb);
+    float advance = hit.distance + 2.0 * EPSILON;
+    remaining -= advance;
+    origin += direction * advance;
+  }
+  return vec3(0.0);
+}
+
+vec3 directLight(vec3 point, vec3 normal) {
+  if (uLightCount == 0) return vec3(0.0);
+  int id = uLights[int(random() * float(uLightCount))];
+  LightSample light = sampleLight(id);
+  vec3 origin = point + normal * (2.0 * EPSILON);
+  vec3 delta = light.point - origin;
+  float distanceSquared = dot(delta, delta);
+  if (distanceSquared < EPSILON) return vec3(0.0);
+  vec3 direction = delta * inversesqrt(distanceSquared);
+  float cosine = dot(normal, direction);
+  float lightCosine = dot(light.normal, -direction);
+  if (cosine <= 0.0 || lightCosine <= 0.0) return vec3(0.0);
+  vec3 visible = lightVisibility(origin, direction, sqrt(distanceSquared));
+  float factor = cosine * lightCosine * light.area * float(uLightCount) / (PI * distanceSquared);
+  return visible * uMaterial[id].rgb * uOptics[id].y * factor;
+}
+
+vec3 trace(vec3 origin, vec3 direction) {
+  vec3 radiance = vec3(0.0);
+  vec3 throughput = vec3(1.0);
+  bool specular = true;
+
+  for (int bounce = 0; bounce < 7; ++bounce) {
+    if (bounce >= uBounceLimit) break;
+    Hit hit = intersectScene(origin, direction, 100.0);
+    if (hit.id == -2) break;
+    vec3 point = origin + direction * hit.distance;
+    Material material = surfaceMaterial(hit, point);
+    if (specular) radiance += throughput * material.color * material.emission;
+
+    bool entering = dot(direction, hit.normal) < 0.0;
+    vec3 normal = entering ? hit.normal : -hit.normal;
+    float diffuse = (1.0 - material.reflection) * (1.0 - material.transparency);
+    if (diffuse > 0.0) radiance += throughput * material.color * diffuse * directLight(point, normal);
+
+    // Schlick Fresnel and Snell refraction for glass with IOR 1.5.
+    float transmission = (1.0 - material.reflection) * material.transparency;
+    float cosine = clamp(-dot(direction, normal), 0.0, 1.0);
+    float fresnel = 0.04 + 0.96 * pow(1.0 - cosine, 5.0);
+    vec3 refracted = refract(direction, normal, entering ? 1.0 / 1.5 : 1.5);
+    if (dot(refracted, refracted) < 0.5) fresnel = 1.0;
+    float reflection = material.reflection + transmission * fresnel;
+
+    float choice = random();
+    if (choice < reflection) {
+      direction = reflect(direction, normal);
+      throughput *= mix(vec3(1.0), sqrt(material.color), 0.45 * (1.0 - material.transparency));
+      specular = true;
+    } else if (choice < reflection + transmission * (1.0 - fresnel)) {
+      direction = normalize(refracted);
+      throughput *= glassTint(material.color);
+      specular = true;
+    } else {
+      direction = cosineHemisphere(normal);
+      throughput *= material.color;
+      specular = false;
+    }
+    origin = point + normal * (dot(direction, normal) >= 0.0 ? 2.0 * EPSILON : -2.0 * EPSILON);
+    if (max(throughput.r, max(throughput.g, throughput.b)) < 0.005) break;
+  }
+  return min(radiance, vec3(25.0));
+}
+
+vec3 cameraRay(vec2 uv) {
+  if (uPanorama == 1) {
+    float yaw = uv.x * PI;
+    float pitch = uv.y * PI * 0.5;
+    return uCameraBasis * vec3(sin(yaw) * cos(pitch), sin(pitch), cos(yaw) * cos(pitch));
+  }
+  vec2 fieldOfView = vec2(uResolution.x / uResolution.y, 1.0) * 0.625;
+  return normalize(uCameraBasis * vec3(uv * fieldOfView, 1.0));
+}
+
+void main() {
+  uvec2 p = uvec2(gl_FragCoord.xy);
+  rng = (p.x * 1973u + p.y * 9277u + uint(uFrame) * 26699u) | 1u;
+  vec2 jitter = vec2(random(), random()) - 0.5;
+  vec2 uv = (gl_FragCoord.xy + jitter) * 2.0 / uResolution - 1.0;
+  vec3 sampleColor = trace(uCamera, cameraRay(uv));
+  if (uFrame > 0) {
+    vec3 previous = texelFetch(uPrevious, ivec2(p), 0).rgb;
+    sampleColor = mix(previous, sampleColor, 1.0 / (float(uFrame) + 1.0));
+  }
+  pixel = vec4(sampleColor, 1.0);
+}`;
+
+const displaySource = `#version 300 es
+precision highp float;
+uniform sampler2D uImage;
+in vec2 uv;
+out vec4 pixel;
+void main() {
+  vec3 color = texture(uImage, uv).rgb;
+  color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
+  pixel = vec4(pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2)), 1.0);
+}`;
+  </script>
+  <!-- Scene editor and renderer -->
+  <script>
+"use strict";
+
+const MAX_OBJECTS = 24;
+const ROOM_MIN = [-5, 0, -6];
+const ROOM_MAX = [5, 5, 6];
+const DEFAULT_MATERIAL = { reflection: 50, emission: 0, transparency: 0, color: "#969696" };
+const SHAPE_NAMES = { sphere: "Сфера", box: "Куб" };
+const START_CAMERA = { position: [0.05, 1.85, 4.7], yaw: 0, pitch: -0.085 };
+const MAX_SAMPLES = 96;
+const MOVEMENT_KEYS = ["KeyW", "KeyA", "KeyS", "KeyD"];
+const byId = (id) => document.getElementById(id);
+
+const canvas = byId("scene");
+const viewer = canvas.closest(".viewer");
+const objectList = byId("objects");
+const properties = byId("properties");
+const addButton = byId("add-object");
+const captureButton = byId("capture");
+const editorStatus = byId("editor-status");
+const inputStatus = byId("input-status");
+const positionInputs = ["x", "y", "z"].map((axis) => byId("position-" + axis));
+const sizeInput = byId("size");
+const colorInput = byId("color");
+const sliders = ["reflection", "emission", "transparency"].map((key) => ({
+  key, input: byId(key), output: byId(key + "-value"),
+}));
+
+let nextId = 1;
+let sceneDirty = true;
+let camera = { ...START_CAMERA, position: [...START_CAMERA.position] };
+let panorama = false;
+let renderer;
+let frameRequest = 0;
+let lastFrame = null;
+let interactionEnds = 0;
+let samples = 0;
+const keys = new Set();
+
+function createObject(type, position, size, changes = {}, name = SHAPE_NAMES[type] + " " + nextId) {
+  return { id: nextId++, type, name, position, size, ...DEFAULT_MATERIAL, ...changes };
+}
+
+const objects = [
+  createObject("sphere", [-1.45, 1.18, -0.95], 1.18, { reflection: 91, color: "#d8dbe1" }, "Зеркальная сфера"),
+  createObject("box", [1.58, 0.87, -1.9], 0.87, { reflection: 19, color: "#e19a56" }, "Янтарный куб"),
+  createObject("sphere", [1.01, 0.76, 0.5], 0.76, { reflection: 8, transparency: 93, color: "#70def0" }, "Стеклянная сфера"),
+  createObject("box", [-0.7, 4.48, -1.7], 0.49, { reflection: 0, emission: 85, color: "#fff2d9" }, "Потолочный свет"),
+  createObject("sphere", [2.8, 2.78, -3.6], 0.52, { reflection: 0, emission: 28, color: "#93dbff" }, "Голубой свет"),
+];
+let selected = objects[0];
+
+function clamp(value, min, max) {
+  return Math.min(max, Math.max(min, value));
+}
+
+function rgbFromHex(hex) {
+  return [1, 3, 5].map((offset) => Number.parseInt(hex.slice(offset, offset + 2), 16));
+}
+
+function linearFromSrgb(channel) {
+  const value = channel / 255;
+  return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+}
+
+function cameraBasis() {
+  const sy = Math.sin(camera.yaw);
+  const cy = Math.cos(camera.yaw);
+  const sp = Math.sin(camera.pitch);
+  const cp = Math.cos(camera.pitch);
+  return [
+    cy, 0, sy,             // Right
+    -sy * sp, cp, cy * sp, // Up
+    sy * cp, sp, -cy * cp, // Forward
+  ];
+}
+
+function setStatus(element, message = "") {
+  element.textContent = message;
+  element.hidden = !message;
+}
+
+function scheduleFrame() {
+  if (renderer && !frameRequest) frameRequest = requestAnimationFrame(drawFrame);
+}
+
+function invalidate(interactive = false) {
+  samples = 0;
+  interactionEnds = interactive ? performance.now() + 140 : 0;
+  scheduleFrame();
+}
+
+function renderObjectList() {
+  objectList.replaceChildren();
+  for (const object of objects) {
+    const row = document.createElement("li");
+    const button = document.createElement("button");
+    const swatch = document.createElement("span");
+    const name = document.createElement("span");
+    const light = document.createElement("span");
+
+    button.type = "button";
+    button.dataset.id = object.id;
+    button.setAttribute("aria-pressed", String(object === selected));
+    swatch.className = "object-shape " + object.type;
+    name.textContent = object.name;
+    light.className = "object-light";
+    light.textContent = "✦";
+    light.title = "Источник света";
+    swatch.style.backgroundColor = object.color;
+    light.hidden = object.emission === 0;
+    button.append(swatch, name, light);
+    row.append(button);
+    objectList.append(row);
+  }
+  byId("object-count").textContent = objects.length + " / " + MAX_OBJECTS;
+  addButton.disabled = objects.length >= MAX_OBJECTS;
+}
+
+function showProperties() {
+  properties.hidden = !selected;
+  if (!selected) return;
+  for (const slider of sliders) {
+    slider.input.value = selected[slider.key];
+    slider.output.value = slider.input.value + "%";
+  }
+  colorInput.value = selected.color;
+  byId("color-value").value = "RGB " + rgbFromHex(selected.color).join(", ");
+  for (const [axis, input] of positionInputs.entries()) {
+    input.min = rounded(ROOM_MIN[axis] + selected.size);
+    input.max = rounded(ROOM_MAX[axis] - selected.size);
+    input.value = rounded(selected.position[axis]);
+  }
+  sizeInput.value = rounded(selected.size);
+}
+
+function rounded(value) {
+  return Number(value.toFixed(2));
+}
+
+function updateMaterial() {
+  const row = objectList.querySelector('[data-id="' + selected.id + '"]');
+  row.querySelector(".object-shape").style.backgroundColor = selected.color;
+  row.querySelector(".object-light").hidden = selected.emission === 0;
+  sceneDirty = true;
+  invalidate(true);
+}
+
+for (const { key, input, output } of sliders) {
+  input.addEventListener("input", () => {
+    selected[key] = input.valueAsNumber;
+    output.value = input.value + "%";
+    updateMaterial();
+  });
+}
+
+colorInput.addEventListener("input", () => {
+  selected.color = colorInput.value;
+  byId("color-value").value = "RGB " + rgbFromHex(selected.color).join(", ");
+  updateMaterial();
+});
+
+function constrainPosition(object) {
+  object.position = object.position.map((value, axis) =>
+    clamp(value, ROOM_MIN[axis] + object.size, ROOM_MAX[axis] - object.size)
+  );
+}
+
+function changeTransform(input, axis) {
+  if (!selected) return;
+  const value = input.valueAsNumber;
+  if (Number.isFinite(value)) {
+    if (axis === undefined) selected.size = clamp(rounded(value), 0.2, 2.45);
+    else selected.position[axis] = rounded(value);
+    constrainPosition(selected);
+    sceneDirty = true;
+    invalidate();
+  }
+  showProperties();
+}
+
+for (const [axis, input] of positionInputs.entries()) {
+  input.addEventListener("change", () => changeTransform(input, axis));
+}
+sizeInput.addEventListener("change", () => changeTransform(sizeInput));
+
+objectList.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-id]");
+  if (!button) return;
+  selected = objects.find((object) => object.id === Number(button.dataset.id));
+  objectList.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+  button.setAttribute("aria-pressed", "true");
+  showProperties();
+});
+
+function fitsAt(position, size) {
+  const insideRoom = position.every((value, axis) =>
+    value >= ROOM_MIN[axis] + size && value <= ROOM_MAX[axis] - size
+  );
+  if (!insideRoom) return false;
+  const distanceToCamera = Math.hypot(...position.map((value, axis) => value - camera.position[axis]));
+  if (distanceToCamera < size + 0.35) return false;
+  return !objects.some((object) =>
+    position.every((value, axis) => Math.abs(value - object.position[axis]) < size + object.size + 0.05)
+  );
+}
+
+function openPosition(size) {
+  const [x, , z] = camera.position;
+  const y = Math.max(size, camera.position[1] - 0.8);
+  const sin = Math.sin(camera.yaw);
+  const cos = Math.cos(camera.yaw);
+  for (const distance of [2.6, 3.6, 1.8, 4.6]) {
+    for (const sideways of [0, 1.1, -1.1, 2.2, -2.2]) {
+      const position = [x + distance * sin + sideways * cos, y, z - distance * cos + sideways * sin].map(rounded);
+      if (fitsAt(position, size)) return position;
+    }
+  }
+
+  for (let y = size + 0.05; y < ROOM_MAX[1] - size; y += 1.2) {
+    for (let z = -4.8; z <= 4.8; z += 1.2) {
+      for (let x = -3.6; x <= 3.6; x += 1.2) {
+        const position = [x, y, z].map(rounded);
+        if (fitsAt(position, size)) return position;
+      }
+    }
+  }
+  return null;
+}
+
+addButton.addEventListener("click", () => {
+  if (objects.length >= MAX_OBJECTS) return;
+  const size = 0.55;
+  const position = openPosition(size);
+  if (!position) {
+    setStatus(editorStatus, "Нет свободного места. Переместите или уменьшите один из объектов.");
+    return;
+  }
+  selected = createObject(byId("object-type").value, position, size);
+  objects.push(selected);
+  setStatus(editorStatus);
+  renderObjectList();
+  objectList.querySelector('[aria-pressed="true"]').scrollIntoView({ block: "nearest" });
+  showProperties();
+  sceneDirty = true;
+  invalidate();
+});
+
+byId("remove-object").addEventListener("click", () => {
+  const index = objects.indexOf(selected);
+  objects.splice(index, 1);
+  selected = objects[Math.min(index, objects.length - 1)];
+  setStatus(editorStatus);
+  renderObjectList();
+  showProperties();
+  (objectList.querySelector('[aria-pressed="true"]') || addButton).focus();
+  sceneDirty = true;
+  invalidate();
+});
+
+function setProjection(isPanorama) {
+  panorama = isPanorama;
+  byId("perspective").setAttribute("aria-pressed", String(!panorama));
+  byId("panorama").setAttribute("aria-pressed", String(panorama));
+  invalidate();
+}
+
+byId("perspective").addEventListener("click", () => setProjection(false));
+byId("panorama").addEventListener("click", () => setProjection(true));
+byId("reset-camera").addEventListener("click", () => {
+  camera = { ...START_CAMERA, position: [...START_CAMERA.position] };
+  invalidate();
+});
+
+function hasPointerLock() {
+  return document.pointerLockElement === canvas;
+}
+
+function pointerError() {
+  if (!hasPointerLock() && renderer) {
+    setStatus(inputStatus, "Браузер не захватил мышь. Нажмите на сцену, чтобы повторить.");
+  }
+}
+
+function togglePointer() {
+  if (!renderer) return;
+  if (hasPointerLock()) {
+    document.exitPointerLock();
+    return;
+  }
+  setStatus(inputStatus);
+  if (!canvas.requestPointerLock) {
+    setStatus(inputStatus, "В этом браузере захват мыши недоступен.");
+    return;
+  }
+  try {
+    canvas.requestPointerLock()?.catch(pointerError);
+  } catch {
+    pointerError();
+  }
+}
+
+captureButton.addEventListener("click", togglePointer);
+canvas.addEventListener("click", () => { if (!hasPointerLock()) togglePointer(); });
+canvas.addEventListener("keydown", (event) => {
+  if (!hasPointerLock() && event.code === "Enter") togglePointer();
+});
+document.addEventListener("pointerlockerror", pointerError);
+document.addEventListener("pointerlockchange", () => {
+  const locked = hasPointerLock();
+  if (!locked) keys.clear();
+  viewer.classList.toggle("locked", locked);
+  captureButton.textContent = locked ? "Освободить мышь" : "Захватить мышь";
+  if (locked) {
+    canvas.focus({ preventScroll: true });
+    setStatus(inputStatus);
+  }
+});
+
+document.addEventListener("mousemove", (event) => {
+  if (!hasPointerLock() || (!event.movementX && !event.movementY)) return;
+  camera.yaw = (camera.yaw + event.movementX * 0.0024) % (2 * Math.PI);
+  camera.pitch = clamp(camera.pitch - event.movementY * 0.0024, -1.55, 1.55);
+  invalidate(true);
+});
+
+document.addEventListener("keydown", (event) => {
+  if (!hasPointerLock()) return;
+  if (event.code === "Escape") {
+    document.exitPointerLock();
+    return;
+  }
+  if (!MOVEMENT_KEYS.includes(event.code)) return;
+  event.preventDefault();
+  keys.add(event.code);
+  scheduleFrame();
+});
+document.addEventListener("keyup", (event) => keys.delete(event.code));
+window.addEventListener("blur", () => keys.clear());
+document.addEventListener("visibilitychange", () => {
+  keys.clear();
+  lastFrame = null;
+});
+
+function moveCamera(delta) {
+  const forward = Number(keys.has("KeyW")) - Number(keys.has("KeyS"));
+  const sideways = Number(keys.has("KeyD")) - Number(keys.has("KeyA"));
+  if ((!forward && !sideways) || delta === 0) return false;
+  const step = (3.25 * delta) / Math.hypot(forward, sideways);
+  const sy = Math.sin(camera.yaw);
+  const cy = Math.cos(camera.yaw);
+  const [x, y, z] = camera.position;
+  const nextX = clamp(x + step * (sy * forward + cy * sideways), ROOM_MIN[0] + 0.18, ROOM_MAX[0] - 0.18);
+  const nextZ = clamp(z + step * (-cy * forward + sy * sideways), ROOM_MIN[2] + 0.18, ROOM_MAX[2] - 0.18);
+  if (nextX === x && nextZ === z) return false;
+  camera.position = [nextX, y, nextZ];
+  return true;
+}
+
+function makeRenderer() {
+  const gl = canvas.getContext("webgl2", { alpha: false, antialias: false, depth: false });
+  if (!gl) throw new Error("WebGL 2 недоступен. Откройте симулятор в браузере с поддержкой WebGL 2.");
+
+  function compile(kind, source) {
+    const shader = gl.createShader(kind);
+    gl.shaderSource(shader, source);
+    gl.compileShader(shader);
+    if (!gl.getShaderParameter(shader, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(shader));
+    return shader;
+  }
+
+  const vertex = compile(gl.VERTEX_SHADER, vertexSource);
+  function createProgram(source, names) {
+    const program = gl.createProgram();
+    const fragment = compile(gl.FRAGMENT_SHADER, source);
+    gl.attachShader(program, vertex);
+    gl.attachShader(program, fragment);
+    gl.linkProgram(program);
+    gl.deleteShader(fragment);
+    if (!gl.getProgramParameter(program, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(program));
+    const uniforms = Object.fromEntries(names.map((name) => [name, gl.getUniformLocation(program, name)]));
+    return { program, uniforms };
+  }
+
+  const path = createProgram(pathSource, [
+    "uCamera", "uCameraBasis", "uResolution", "uPanorama", "uObjectCount", "uGeometry[0]",
+    "uMaterial[0]", "uOptics[0]", "uLightCount", "uLights[0]", "uFrame", "uBounceLimit", "uPrevious",
+  ]);
+  const display = createProgram(displaySource, ["uImage"]);
+  gl.deleteShader(vertex);
+  gl.bindVertexArray(gl.createVertexArray());
+  const format = gl.getExtension("EXT_color_buffer_float") ? gl.RGBA16F : gl.RGBA8;
+  const elementType = format === gl.RGBA16F ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
+  const targets = [0, 1].map(() => ({ texture: gl.createTexture(), buffer: gl.createFramebuffer() }));
+  let targetWidth = 0;
+  let targetHeight = 0;
+
+  function resize(width, height) {
+    if (targetWidth === width && targetHeight === height) return false;
+    canvas.width = width;
+    canvas.height = height;
+    targetWidth = width;
+    targetHeight = height;
+    gl.viewport(0, 0, width, height);
+    for (const { texture, buffer } of targets) {
+      gl.bindTexture(gl.TEXTURE_2D, texture);
+      gl.texImage2D(gl.TEXTURE_2D, 0, format, width, height, 0, gl.RGBA, elementType, null);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, buffer);
+      gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, texture, 0);
+      if (gl.checkFramebufferStatus(gl.FRAMEBUFFER) !== gl.FRAMEBUFFER_COMPLETE) {
+        throw new Error("Не удалось подготовить буфер трассировки WebGL 2.");
+      }
+    }
+    return true;
+  }
+
+  function uploadScene() {
+    const geometry = new Float32Array(4 * MAX_OBJECTS);
+    const materials = new Float32Array(4 * MAX_OBJECTS);
+    const optics = new Float32Array(3 * MAX_OBJECTS);
+    const lights = new Int32Array(MAX_OBJECTS);
+    let lightCount = 0;
+    for (const [index, object] of objects.entries()) {
+      const color = rgbFromHex(object.color).map(linearFromSrgb);
+      geometry.set([...object.position, object.size], 4 * index);
+      materials.set([...color, object.reflection / 100], 4 * index);
+      optics.set([object.type === "box" ? 1 : 0, object.emission * 0.13, object.transparency / 100], 3 * index);
+      if (object.emission > 0) lights[lightCount++] = index;
+    }
+
+    const u = path.uniforms;
+    gl.uniform1i(u.uObjectCount, objects.length);
+    gl.uniform4fv(u["uGeometry[0]"], geometry);
+    gl.uniform4fv(u["uMaterial[0]"], materials);
+    gl.uniform3fv(u["uOptics[0]"], optics);
+    gl.uniform1i(u.uLightCount, lightCount);
+    gl.uniform1iv(u["uLights[0]"], lights);
+  }
+
+  function draw(frame, interactive) {
+    const current = targets[frame % 2];
+    const previous = targets[(frame + 1) % 2];
+    const u = path.uniforms;
+    gl.useProgram(path.program);
+    if (sceneDirty) {
+      uploadScene();
+      sceneDirty = false;
+    }
+    gl.uniform3fv(u.uCamera, camera.position);
+    gl.uniformMatrix3fv(u.uCameraBasis, false, cameraBasis());
+    gl.uniform2f(u.uResolution, targetWidth, targetHeight);
+    gl.uniform1i(u.uPanorama, Number(panorama));
+    gl.uniform1i(u.uFrame, frame);
+    gl.uniform1i(u.uBounceLimit, interactive ? 4 : 7);
+    gl.uniform1i(u.uPrevious, 0);
+    gl.activeTexture(gl.TEXTURE0);
+    gl.bindTexture(gl.TEXTURE_2D, previous.texture);
+    gl.bindFramebuffer(gl.FRAMEBUFFER, current.buffer);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+
+    gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+    gl.useProgram(display.program);
+    gl.uniform1i(display.uniforms.uImage, 0);
+    gl.bindTexture(gl.TEXTURE_2D, current.texture);
+    gl.drawArrays(gl.TRIANGLES, 0, 3);
+  }
+
+  return { resize, draw };
+}
+
+function drawFrame(now) {
+  frameRequest = 0;
+  const delta = lastFrame === null ? 0 : Math.min((now - lastFrame) / 1000, 0.05);
+  lastFrame = now;
+  if (moveCamera(delta)) {
+    interactionEnds = now + 140;
+    samples = 0;
+  }
+  const interactive = now < interactionEnds;
+  const width = canvas.clientWidth;
+  const height = canvas.clientHeight;
+  if (width === 0 || height === 0) return;
+  const pixelBudget = interactive ? 115000 : 440000;
+  const scale = Math.min(1, Math.sqrt(pixelBudget / (width * height)));
+  try {
+    if (renderer.resize(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)))) {
+      samples = 0;
+    }
+    if (samples < MAX_SAMPLES || interactive) renderer.draw(interactive ? 0 : samples++, interactive);
+  } catch (error) {
+    showRenderError(error);
+    return;
+  }
+
+  if (interactive || samples < MAX_SAMPLES || keys.size) scheduleFrame();
+  else lastFrame = null;
+}
+
+function showRenderError(error) {
+  renderer = null;
+  viewer.classList.add("failed");
+  captureButton.disabled = true;
+  console.error(error);
+  setStatus(byId("scene-error"), error.message.startsWith("WebGL 2 недоступен")
+    ? error.message
+    : "Не удалось запустить трассировку WebGL 2. Подробности доступны в консоли браузера.");
+}
+
+canvas.addEventListener("webglcontextlost", (event) => {
+  event.preventDefault();
+  if (hasPointerLock()) document.exitPointerLock();
+  if (frameRequest) cancelAnimationFrame(frameRequest);
+  frameRequest = 0;
+  lastFrame = null;
+  renderer = null;
+  captureButton.disabled = true;
+  viewer.classList.add("failed");
+  setStatus(byId("scene-error"), "Контекст WebGL потерян. Ожидание восстановления…");
+});
+canvas.addEventListener("webglcontextrestored", startRenderer);
+
+function startRenderer() {
+  try {
+    renderer = makeRenderer();
+    sceneDirty = true;
+    captureButton.disabled = false;
+    viewer.classList.remove("failed");
+    setStatus(byId("scene-error"));
+    invalidate();
+  } catch (error) {
+    showRenderError(error);
+  }
+}
+
+renderObjectList();
+showProperties();
+new ResizeObserver(() => invalidate()).observe(canvas);
+startRenderer();
+  </script>
 </body>
 </html>
