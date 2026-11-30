@@ -263,7 +263,8 @@ uniform vec4 uMaterial[MAX_OBJECTS];
 uniform vec3 uOptics[MAX_OBJECTS]; // Shape (0 = sphere, 1 = box), emission, transmission.
 uniform int uLightCount;
 uniform int uLights[MAX_OBJECTS];
-uniform int uFrame;
+uniform uint uFrame;
+uniform float uSampleWeight;
 uniform int uBounceLimit;
 uniform sampler2D uPrevious;
 out vec4 pixel;
@@ -507,13 +508,13 @@ vec3 cameraRay(vec2 uv) {
 
 void main() {
   uvec2 p = uvec2(gl_FragCoord.xy);
-  rng = (p.x * 1973u + p.y * 9277u + uint(uFrame) * 26699u) | 1u;
+  rng = (p.x * 1973u + p.y * 9277u + uFrame * 26699u) | 1u;
   vec2 jitter = vec2(random(), random()) - 0.5;
   vec2 uv = (gl_FragCoord.xy + jitter) * 2.0 / uResolution - 1.0;
   vec3 sampleColor = trace(uCamera, cameraRay(uv));
-  if (uFrame > 0) {
+  if (uSampleWeight < 1.0) {
     vec3 previous = texelFetch(uPrevious, ivec2(p), 0).rgb;
-    sampleColor = mix(previous, sampleColor, 1.0 / (float(uFrame) + 1.0));
+    sampleColor = mix(previous, sampleColor, uSampleWeight);
   }
   pixel = vec4(sampleColor, 1.0);
 }`;
@@ -539,7 +540,8 @@ const ROOM_MAX = [5, 5, 6];
 const DEFAULT_MATERIAL = { reflection: 50, emission: 0, transparency: 0, color: "#969696" };
 const SHAPE_NAMES = { sphere: "Сфера", box: "Куб" };
 const START_CAMERA = { position: [0.05, 1.85, 4.7], yaw: 0, pitch: -0.085 };
-const MAX_SAMPLES = 96;
+// Keep a minimum sample weight so the half-float history can keep updating.
+const HISTORY_LENGTH = 256;
 const MOVEMENT_KEYS = ["KeyW", "KeyA", "KeyS", "KeyD"];
 const byId = (id) => document.getElementById(id);
 
@@ -613,7 +615,13 @@ function setStatus(element, message = "") {
 }
 
 function scheduleFrame() {
-  if (renderer && !frameRequest) frameRequest = requestAnimationFrame(drawFrame);
+  if (renderer && !document.hidden && !frameRequest) frameRequest = requestAnimationFrame(drawFrame);
+}
+
+function stopFrame() {
+  if (frameRequest) cancelAnimationFrame(frameRequest);
+  frameRequest = 0;
+  lastFrame = null;
 }
 
 function invalidate(interactive = false) {
@@ -871,7 +879,8 @@ document.addEventListener("keyup", (event) => keys.delete(event.code));
 window.addEventListener("blur", () => keys.clear());
 document.addEventListener("visibilitychange", () => {
   keys.clear();
-  lastFrame = null;
+  if (document.hidden) stopFrame();
+  else scheduleFrame();
 });
 
 function moveCamera(delta) {
@@ -916,7 +925,8 @@ function makeRenderer() {
 
   const path = createProgram(pathSource, [
     "uCamera", "uCameraBasis", "uResolution", "uPanorama", "uObjectCount", "uGeometry[0]",
-    "uMaterial[0]", "uOptics[0]", "uLightCount", "uLights[0]", "uFrame", "uBounceLimit", "uPrevious",
+    "uMaterial[0]", "uOptics[0]", "uLightCount", "uLights[0]", "uFrame", "uSampleWeight",
+    "uBounceLimit", "uPrevious",
   ]);
   const display = createProgram(displaySource, ["uImage"]);
   gl.deleteShader(vertex);
@@ -924,19 +934,25 @@ function makeRenderer() {
   const format = gl.getExtension("EXT_color_buffer_float") ? gl.RGBA16F : gl.RGBA8;
   const elementType = format === gl.RGBA16F ? gl.HALF_FLOAT : gl.UNSIGNED_BYTE;
   const targets = [0, 1].map(() => ({ texture: gl.createTexture(), buffer: gl.createFramebuffer() }));
+  const maxSize = Math.min(gl.getParameter(gl.MAX_TEXTURE_SIZE), gl.getParameter(gl.MAX_RENDERBUFFER_SIZE));
+  const [maxWidth, maxHeight] = gl.getParameter(gl.MAX_VIEWPORT_DIMS);
+  let frameIndex = 0;
   let targetWidth = 0;
   let targetHeight = 0;
 
   function resize(width, height) {
-    if (targetWidth === width && targetHeight === height) return false;
+    const scale = Math.min(1, maxSize / Math.max(width, height), maxWidth / width, maxHeight / height);
+    width = Math.max(1, Math.floor(width * scale));
+    height = Math.max(1, Math.floor(height * scale));
+    if (targetWidth && canvas.width === width && canvas.height === height) return false;
     canvas.width = width;
     canvas.height = height;
-    targetWidth = width;
-    targetHeight = height;
-    gl.viewport(0, 0, width, height);
+    targetWidth = gl.drawingBufferWidth;
+    targetHeight = gl.drawingBufferHeight;
+    gl.viewport(0, 0, targetWidth, targetHeight);
     for (const { texture, buffer } of targets) {
       gl.bindTexture(gl.TEXTURE_2D, texture);
-      gl.texImage2D(gl.TEXTURE_2D, 0, format, width, height, 0, gl.RGBA, elementType, null);
+      gl.texImage2D(gl.TEXTURE_2D, 0, format, targetWidth, targetHeight, 0, gl.RGBA, elementType, null);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.NEAREST);
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE);
@@ -973,9 +989,9 @@ function makeRenderer() {
     gl.uniform1iv(u["uLights[0]"], lights);
   }
 
-  function draw(frame, interactive) {
-    const current = targets[frame % 2];
-    const previous = targets[(frame + 1) % 2];
+  function draw(sampleWeight, interactive) {
+    const current = targets[frameIndex % 2];
+    const previous = targets[(frameIndex + 1) % 2];
     const u = path.uniforms;
     gl.useProgram(path.program);
     if (sceneDirty) {
@@ -986,7 +1002,8 @@ function makeRenderer() {
     gl.uniformMatrix3fv(u.uCameraBasis, false, cameraBasis());
     gl.uniform2f(u.uResolution, targetWidth, targetHeight);
     gl.uniform1i(u.uPanorama, Number(panorama));
-    gl.uniform1i(u.uFrame, frame);
+    gl.uniform1ui(u.uFrame, frameIndex);
+    gl.uniform1f(u.uSampleWeight, sampleWeight);
     gl.uniform1i(u.uBounceLimit, interactive ? 4 : 7);
     gl.uniform1i(u.uPrevious, 0);
     gl.activeTexture(gl.TEXTURE0);
@@ -999,6 +1016,7 @@ function makeRenderer() {
     gl.uniform1i(display.uniforms.uImage, 0);
     gl.bindTexture(gl.TEXTURE_2D, current.texture);
     gl.drawArrays(gl.TRIANGLES, 0, 3);
+    frameIndex = (frameIndex + 1) >>> 0;
   }
 
   return { resize, draw };
@@ -1013,23 +1031,22 @@ function drawFrame(now) {
     samples = 0;
   }
   const interactive = now < interactionEnds;
-  const width = canvas.clientWidth;
-  const height = canvas.clientHeight;
+  const { width, height } = canvas.getBoundingClientRect();
   if (width === 0 || height === 0) return;
-  const pixelBudget = interactive ? 115000 : 440000;
-  const scale = Math.min(1, Math.sqrt(pixelBudget / (width * height)));
+  const pixelRatio = window.devicePixelRatio || 1;
+  const pixelWidth = Math.max(1, Math.round(width * pixelRatio));
+  const pixelHeight = Math.max(1, Math.round(height * pixelRatio));
+
   try {
-    if (renderer.resize(Math.max(1, Math.round(width * scale)), Math.max(1, Math.round(height * scale)))) {
-      samples = 0;
-    }
-    if (samples < MAX_SAMPLES || interactive) renderer.draw(interactive ? 0 : samples++, interactive);
+    if (renderer.resize(pixelWidth, pixelHeight)) samples = 0;
+    renderer.draw(interactive ? 1 : 1 / (samples + 1), interactive);
+    if (!interactive) samples = Math.min(samples + 1, HISTORY_LENGTH - 1);
   } catch (error) {
     showRenderError(error);
     return;
   }
 
-  if (interactive || samples < MAX_SAMPLES || keys.size) scheduleFrame();
-  else lastFrame = null;
+  scheduleFrame();
 }
 
 function showRenderError(error) {
@@ -1045,9 +1062,7 @@ function showRenderError(error) {
 canvas.addEventListener("webglcontextlost", (event) => {
   event.preventDefault();
   if (hasPointerLock()) document.exitPointerLock();
-  if (frameRequest) cancelAnimationFrame(frameRequest);
-  frameRequest = 0;
-  lastFrame = null;
+  stopFrame();
   renderer = null;
   captureButton.disabled = true;
   viewer.classList.add("failed");
@@ -1070,7 +1085,7 @@ function startRenderer() {
 
 renderObjectList();
 showProperties();
-new ResizeObserver(() => invalidate()).observe(canvas);
+new ResizeObserver(scheduleFrame).observe(canvas);
 startRenderer();
   </script>
 </body>
