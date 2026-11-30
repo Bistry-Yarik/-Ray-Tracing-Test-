@@ -179,6 +179,7 @@ input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid
         </div>
         <div><button type="button" class="button secondary" id="move-tool" aria-pressed="false">E · Перемещение</button> <button type="button" class="button secondary" id="scale-tool" aria-pressed="false">Q · Масштаб</button></div>
       </div>
+      <p id="wall-status" role="status" hidden></p>
       <p id="look-status" role="status" hidden></p>
     </section>
 
@@ -259,6 +260,7 @@ uniform vec2 uResolution;
 uniform int uPanorama;
 uniform int uObjectCount;
 uniform vec4 uGeometry[MAX_OBJECTS];
+uniform vec3 uExtent[MAX_OBJECTS];
 uniform vec4 uMaterial[MAX_OBJECTS];
 uniform vec3 uOptics[MAX_OBJECTS]; // Shape (0 = sphere, 1 = box), emission, transmission.
 uniform int uLightCount;
@@ -316,22 +318,26 @@ Hit intersectScene(vec3 origin, vec3 direction, float limit) {
     if (id >= uObjectCount) break;
     vec4 geometry = uGeometry[id];
     vec3 localOrigin = origin - geometry.xyz;
+    vec3 extent = uExtent[id];
     vec2 distances;
     bool box = uOptics[id].x > 0.5;
     if (box) {
-      distances = boxDistances(localOrigin, direction, vec3(geometry.w));
+      distances = boxDistances(localOrigin, direction, extent);
       if (distances.x > distances.y) continue;
     } else {
-      float projection = dot(localOrigin, direction);
-      float discriminant = projection * projection - dot(localOrigin, localOrigin) + geometry.w * geometry.w;
+      vec3 scaledOrigin = localOrigin / extent;
+      vec3 scaledDirection = direction / extent;
+      float a = dot(scaledDirection, scaledDirection);
+      float projection = dot(scaledOrigin, scaledDirection);
+      float discriminant = projection * projection - a * (dot(scaledOrigin, scaledOrigin) - 1.0);
       if (discriminant < 0.0) continue;
       float root = sqrt(discriminant);
-      distances = vec2(-projection - root, -projection + root);
+      distances = vec2(-projection - root, -projection + root) / a;
     }
     float distance = distances.x > EPSILON ? distances.x : distances.y;
     if (distance <= EPSILON || distance >= hit.distance) continue;
     vec3 localPoint = localOrigin + direction * distance;
-    vec3 normal = box ? boxNormal(localPoint, vec3(geometry.w)) : normalize(localPoint);
+    vec3 normal = box ? boxNormal(localPoint, extent) : normalize(localPoint / (extent * extent));
     hit = Hit(distance, normal, id);
   }
   return hit;
@@ -408,26 +414,30 @@ vec3 emitterSample(vec3 origin, vec3 normal, vec3 point, vec3 lightNormal, float
 
 vec3 directLightFrom(int id, vec3 origin, vec3 normal, int sampleCount) {
   vec4 geometry = uGeometry[id];
-  float radius = geometry.w;
+  vec3 extent = uExtent[id];
   vec3 towardOrigin = origin - geometry.xyz;
   vec3 light = vec3(0.0);
   if (uOptics[id].x < 0.5) {
-    float distanceToCenter = length(towardOrigin);
-    if (distanceToCenter <= radius) return light;
-    vec3 axis = towardOrigin / distanceToCenter;
+    vec3 scaledOrigin = towardOrigin / extent;
+    float distanceToCenter = length(scaledOrigin);
+    if (distanceToCenter <= 1.0) return light;
+    vec3 axis = scaledOrigin / distanceToCenter;
     vec3 tangent = tangentTo(axis);
-    float cap = radius / distanceToCenter;
-    float area = 2.0 * PI * radius * radius * (1.0 - cap) / float(sampleCount);
+    float cap = 1.0 / distanceToCenter;
+    float area = 2.0 * PI * (1.0 - cap) / float(sampleCount);
     for (int index = 0; index < sampleCount; ++index) {
       float cosine = mix(cap, 1.0, (float(index) + 0.5) / float(sampleCount));
       float sine = sqrt(max(0.0, 1.0 - cosine * cosine));
       vec3 lightNormal = cosine * axis + sine * tangent * (index == 0 ? 1.0 : -1.0);
-      light += emitterSample(origin, normal, geometry.xyz + radius * lightNormal, lightNormal, area);
+      vec3 scaledNormal = lightNormal / extent;
+      float jacobian = extent.x * extent.y * extent.z * length(scaledNormal);
+      light += emitterSample(origin, normal, geometry.xyz + extent * lightNormal,
+                             normalize(scaledNormal), area * jacobian);
     }
   } else {
-    float area = 4.0 * radius * radius / float(sampleCount);
     for (int axis = 0; axis < 3; ++axis) {
-      if (abs(towardOrigin[axis]) <= radius) continue;
+      if (abs(towardOrigin[axis]) <= extent[axis]) continue;
+      float area = 4.0 * extent[(axis + 1) % 3] * extent[(axis + 2) % 3] / float(sampleCount);
       vec3 lightNormal = vec3(0.0);
       lightNormal[axis] = sign(towardOrigin[axis]);
       for (int index = 0; index < sampleCount; ++index) {
@@ -435,7 +445,7 @@ vec3 directLightFrom(int id, vec3 origin, vec3 normal, int sampleCount) {
         vec3 point = lightNormal;
         point[(axis + 1) % 3] = offset;
         point[(axis + 2) % 3] = offset;
-        light += emitterSample(origin, normal, geometry.xyz + radius * point, lightNormal, area);
+        light += emitterSample(origin, normal, geometry.xyz + extent * point, lightNormal, area);
       }
     }
   }
@@ -543,7 +553,13 @@ void main() {
   vec2 uv = gl_FragCoord.xy * 2.0 / uResolution - 1.0;
   Hit firstHit;
   vec3 color = trace(uCamera, cameraRay(uv), firstHit);
-  surface = vec4(0.0, 0.0, 0.0, float(firstHit.id + 2) / 255.0);
+  int selectionId = firstHit.id + 2;
+  if (firstHit.id == -1) {
+    vec3 n = firstHit.normal;
+    int axis = abs(n.x) > 0.5 ? 0 : abs(n.y) > 0.5 ? 1 : 2;
+    selectionId = MAX_OBJECTS + 2 + 2 * axis + (n[axis] < 0.0 ? 1 : 0);
+  }
+  surface = vec4(0.0, 0.0, 0.0, float(selectionId) / 255.0);
   pixel = vec4(color, 1.0);
 }`;
 
@@ -565,7 +581,9 @@ void main() {
   vec3 color = texelFetch(uImage, position, 0).rgb;
   color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
   color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
-  if (uSelection >= 0.0 && !isSelected(texelFetch(uSurface, position, 0).a)) {
+  bool selectedPixel = isSelected(texelFetch(uSurface, position, 0).a);
+  if (selectedPixel && uSelection >= 26.0 / 255.0) color = mix(color, vec3(0.79, 0.98, 0.51), 0.16);
+  if (uSelection >= 0.0 && !selectedPixel) {
     ivec2 lastPixel = textureSize(uSurface, 0) - 1;
     bool nearSelection = false;
     for (int y = -1; y <= 1 && !nearSelection; ++y) {
@@ -627,6 +645,12 @@ const objects = [
   createObject("sphere", [2.8, 2.78, -3.6], 0.52, { reflection: 0, emission: 28, color: "#93dbff" }, "Голубой свет"),
 ];
 let selected = objects[0];
+let selectedWall = null;
+const WALL_NAMES = ["Левая стена", "Правая стена", "Пол", "Потолок", "Дальняя стена", "Ближняя стена"];
+
+function halfExtent(object, axis) {
+  return object.extent?.[axis] ?? object.size;
+}
 
 function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
@@ -705,11 +729,11 @@ function showProperties() {
   colorInput.value = selected.color;
   byId("color-value").value = "RGB " + rgbFromHex(selected.color).join(", ");
   for (const [axis, input] of positionInputs.entries()) {
-    input.min = rounded(ROOM_MIN[axis] + selected.size);
-    input.max = rounded(ROOM_MAX[axis] - selected.size);
+    input.min = rounded(ROOM_MIN[axis] + halfExtent(selected, axis));
+    input.max = rounded(ROOM_MAX[axis] - halfExtent(selected, axis));
     input.value = rounded(selected.position[axis]);
   }
-  sizeInput.value = rounded(selected.size);
+  sizeInput.value = rounded(Math.max(...selected.position.map((_, axis) => halfExtent(selected, axis))));
 }
 
 function rounded(value) {
@@ -740,7 +764,7 @@ colorInput.addEventListener("input", () => {
 
 function constrainPosition(object) {
   object.position = object.position.map((value, axis) =>
-    clamp(value, ROOM_MIN[axis] + object.size, ROOM_MAX[axis] - object.size)
+    clamp(value, ROOM_MIN[axis] + halfExtent(object, axis), ROOM_MAX[axis] - halfExtent(object, axis))
   );
 }
 
@@ -748,7 +772,10 @@ function changeTransform(input, axis) {
   if (!selected) return;
   const value = input.valueAsNumber;
   if (Number.isFinite(value)) {
-    if (axis === undefined) selected.size = clamp(rounded(value), 0.2, 2.45);
+    if (axis === undefined) {
+      selected.size = clamp(rounded(value), 0.2, 2.45);
+      selected.extent = null;
+    }
     else selected.position[axis] = rounded(value);
     constrainPosition(selected);
     sceneDirty = true;
@@ -765,6 +792,8 @@ sizeInput.addEventListener("change", () => changeTransform(sizeInput));
 function selectObject(object) {
   if (!objects.includes(object)) return false;
   if (selected === object) return true;
+  selectedWall = null;
+  setStatus(byId("wall-status"));
   selected = object;
   objectList.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
   objectList.querySelector('[data-id="' + object.id + '"]').setAttribute("aria-pressed", "true");
@@ -786,7 +815,7 @@ function fitsAt(position, size) {
   const distanceToCamera = Math.hypot(...position.map((value, axis) => value - camera.position[axis]));
   if (distanceToCamera < size + 0.35) return false;
   return !objects.some((object) =>
-    position.every((value, axis) => Math.abs(value - object.position[axis]) < size + object.size + 0.05)
+    position.every((value, axis) => Math.abs(value - object.position[axis]) < size + halfExtent(object, axis) + 0.05)
   );
 }
 
@@ -821,6 +850,8 @@ addButton.addEventListener("click", () => {
     setStatus(editorStatus, "Нет свободного места. Переместите или уменьшите один из объектов.");
     return;
   }
+  selectedWall = null;
+  setStatus(byId("wall-status"));
   selected = createObject(byId("object-type").value, position, size);
   objects.push(selected);
   setStatus(editorStatus);
@@ -924,7 +955,7 @@ function updateGizmo() {
     event.preventDefault();
     button.setPointerCapture(event.pointerId);
     drag = { ...handles[axis], axis, object: selected, position: [...selected.position],
-      size: selected.size, tool, x: event.clientX, y: event.clientY, id: event.pointerId };
+      extent: selected.position.map((_, index) => halfExtent(selected, index)), tool, x: event.clientX, y: event.clientY, id: event.pointerId };
   });
   button.addEventListener("lostpointercapture", () => { drag = null; });
 });
@@ -952,8 +983,14 @@ canvas.addEventListener("click", (event) => {
   if (!renderer || look) return;
   canvas.focus({ preventScroll: true });
   const bounds = canvas.getBoundingClientRect();
-  selectObject(renderer.pick((event.clientX - bounds.left) / bounds.width,
-    (event.clientY - bounds.top) / bounds.height));
+  const hit = renderer.pick((event.clientX - bounds.left) / bounds.width,
+    (event.clientY - bounds.top) / bounds.height);
+  if (typeof hit !== "number") { selectObject(hit); return; }
+  selected = undefined;
+  selectedWall = hit;
+  objectList.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
+  setStatus(byId("wall-status"), WALL_NAMES[hit]);
+  showProperties();
 });
 
 function stopLook() {
@@ -984,7 +1021,14 @@ window.addEventListener("pointermove", (event) => {
   if (drag?.id === event.pointerId && drag.object === selected) {
     const offset = ((event.clientX - drag.x) * drag.dx + (event.clientY - drag.y) * drag.dy) * drag.units;
     if (drag.tool === 0) selected.position[drag.axis] = drag.position[drag.axis] + offset;
-    else selected.size = clamp(drag.size + offset, 0.2, 2.45);
+    else {
+      const axis = drag.axis;
+      const fixed = drag.position[axis] - drag.extent[axis];
+      const extent = clamp(drag.extent[axis] + offset / 2, 0.2, (ROOM_MAX[axis] - fixed) / 2);
+      selected.extent = [...drag.extent];
+      selected.extent[axis] = extent;
+      selected.position[axis] = fixed + extent;
+    }
     constrainPosition(selected);
     sceneDirty = true;
     showProperties();
@@ -1063,7 +1107,7 @@ function makeRenderer() {
   }
 
   const path = createProgram(pathSource, [
-    "uCamera", "uCameraBasis", "uResolution", "uPanorama", "uObjectCount", "uGeometry[0]",
+    "uCamera", "uCameraBasis", "uResolution", "uPanorama", "uObjectCount", "uGeometry[0]", "uExtent[0]",
     "uMaterial[0]", "uOptics[0]", "uLightCount", "uLights[0]",
   ]);
   const display = createProgram(displaySource, ["uImage", "uSurface", "uSelection"]);
@@ -1119,6 +1163,7 @@ function makeRenderer() {
 
   function uploadScene() {
     const geometry = new Float32Array(4 * MAX_OBJECTS);
+    const extents = new Float32Array(3 * MAX_OBJECTS);
     const materials = new Float32Array(4 * MAX_OBJECTS);
     const optics = new Float32Array(3 * MAX_OBJECTS);
     const lights = new Int32Array(MAX_OBJECTS);
@@ -1126,6 +1171,7 @@ function makeRenderer() {
     for (const [index, object] of objects.entries()) {
       const color = rgbFromHex(object.color).map(linearFromSrgb);
       geometry.set([...object.position, object.size], 4 * index);
+      extents.set(object.position.map((_, axis) => halfExtent(object, axis)), 3 * index);
       materials.set([...color, object.reflection / 100], 4 * index);
       optics.set([object.type === "box" ? 1 : 0, object.emission * 0.13, object.transparency / 100], 3 * index);
       if (object.emission > 0) lights[lightCount++] = index;
@@ -1134,6 +1180,7 @@ function makeRenderer() {
     const u = path.uniforms;
     gl.uniform1i(u.uObjectCount, objects.length);
     gl.uniform4fv(u["uGeometry[0]"], geometry);
+    gl.uniform3fv(u["uExtent[0]"], extents);
     gl.uniform4fv(u["uMaterial[0]"], materials);
     gl.uniform3fv(u["uOptics[0]"], optics);
     gl.uniform1i(u.uLightCount, lightCount);
@@ -1160,7 +1207,7 @@ function makeRenderer() {
     gl.useProgram(display.program);
     gl.uniform1i(display.uniforms.uImage, 0);
     gl.uniform1i(display.uniforms.uSurface, 1);
-    gl.uniform1f(display.uniforms.uSelection, selected ? (objects.indexOf(selected) + 2) / 255 : -1);
+    gl.uniform1f(display.uniforms.uSelection, selected ? (objects.indexOf(selected) + 2) / 255 : selectedWall === null ? -1 : (MAX_OBJECTS + 2 + selectedWall) / 255);
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, surfaceTexture);
     gl.activeTexture(gl.TEXTURE0);
@@ -1177,7 +1224,8 @@ function makeRenderer() {
     gl.readBuffer(gl.COLOR_ATTACHMENT1);
     gl.readPixels(column, row, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pickBytes);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
-    return drawnObjects[pickBytes[3] - 2] ?? null;
+    const id = pickBytes[3] - 2;
+    return id >= MAX_OBJECTS ? id - MAX_OBJECTS : drawnObjects[id] ?? null;
   }
 
   return { resize, draw, pick };
