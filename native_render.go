@@ -4,7 +4,9 @@ import (
 	"encoding/json"
 	"math"
 	"net/http"
+	"net/url"
 	"runtime"
+	"strings"
 	"sync"
 )
 
@@ -405,6 +407,13 @@ func serveNativeFrame(w http.ResponseWriter, r *http.Request, render func(*rende
 	frame, backend, err := render(&scene)
 	w.Header().Set("X-RayLab-Backend", backend)
 	if err != nil {
+		detail := []rune(strings.ToValidUTF8(err.Error(), "?"))
+		if len(detail) > 500 {
+			detail = detail[:500]
+		}
+		w.Header().Set("X-RayLab-Detail", url.QueryEscape(string(detail)))
+	}
+	if frame == nil {
 		http.Error(w, "Frame backend unavailable", http.StatusConflict)
 		return
 	}

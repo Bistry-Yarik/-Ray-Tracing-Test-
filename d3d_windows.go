@@ -67,6 +67,18 @@ type d3dRenderer struct {
 }
 
 func compileRayShader() (*d3dObject, error) {
+	code, first := compileRayShaderWithFlags(1 << 15) // D3DCOMPILE_OPTIMIZATION_LEVEL3
+	if first == nil {
+		return code, nil
+	}
+	code, second := compileRayShaderWithFlags(1 << 2) // D3DCOMPILE_SKIP_OPTIMIZATION
+	if second == nil {
+		return code, nil
+	}
+	return nil, errors.Join(first, second)
+}
+
+func compileRayShaderWithFlags(flags uintptr) (*d3dObject, error) {
 	compile := windows.NewLazySystemDLL("d3dcompiler_47.dll").NewProc("D3DCompile")
 	if err := compile.Find(); err != nil {
 		return nil, err
@@ -76,7 +88,7 @@ func compileRayShader() (*d3dObject, error) {
 	var code, diagnostics *d3dObject
 	result, _, _ := compile.Call(uintptr(unsafe.Pointer(&rayShader[0])), uintptr(len(rayShader)),
 		0, 0, 0, uintptr(unsafe.Pointer(&entry[0])), uintptr(unsafe.Pointer(&target[0])),
-		1<<15, 0, uintptr(unsafe.Pointer(&code)), uintptr(unsafe.Pointer(&diagnostics)))
+		flags, 0, uintptr(unsafe.Pointer(&code)), uintptr(unsafe.Pointer(&diagnostics)))
 	defer diagnostics.release()
 	if err := d3dError("D3DCompile", result); err != nil {
 		code.release()
@@ -246,18 +258,21 @@ func (r *d3dRenderer) draw(s *renderScene) ([]byte, error) {
 func makeDesktopRenderer() func(*renderScene) ([]byte, string, error) {
 	var once sync.Once
 	var gpu *d3dRenderer
+	var gpuFailure error
 	return func(scene *renderScene) ([]byte, string, error) {
-		once.Do(func() { gpu, _ = newD3DRenderer() })
+		once.Do(func() { gpu, gpuFailure = newD3DRenderer() })
 		if gpu != nil {
-			if frame, err := gpu.draw(scene); err == nil {
+			frame, err := gpu.draw(scene)
+			if err == nil {
 				return frame, "D3D11", nil
 			}
+			gpuFailure = err
 			gpu.close()
 			gpu = nil
 		}
-		if scene.Width > 640 || scene.Height > 440 {
-			return nil, "CPU", errors.New("GPU unavailable for requested frame size")
+		if scene.Width > 1280 || scene.Height > 900 || scene.Width*scene.Height > 900000 {
+			return nil, "CPU", gpuFailure
 		}
-		return renderFrame(scene), "CPU", nil
+		return renderFrame(scene), "CPU", gpuFailure
 	}
 }

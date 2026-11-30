@@ -70,6 +70,7 @@ h1, h2, p { margin: 0; }
 canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
 canvas:focus-visible { outline-offset: -3px; }
 .viewer-footer button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+#gpu-status { overflow-wrap: anywhere; white-space: pre-wrap; }
 .viewer.gpu-1440 .stage { height: auto; aspect-ratio: 16 / 9; }
 .viewer.gpu-1440 #scene { position: absolute; inset: 0; }
 .software-canvas { position: absolute; inset: 0; pointer-events: none; }
@@ -1539,7 +1540,9 @@ document.addEventListener("keydown", (event) => {
   scheduleFrame();
 });
 
-document.addEventListener("keyup", (event) => keys.delete(event.code));
+document.addEventListener("keyup", (event) => {
+  if (keys.delete(event.code) && !keys.size) scheduleFrame();
+});
 window.addEventListener("blur", () => keys.clear());
 document.addEventListener("visibilitychange", () => {
   keys.clear();
@@ -1571,19 +1574,20 @@ function makeNativeRenderer() {
   canvas.after(output);
 
   let width = 1, height = 1, pending = false, failure = null;
-  let selection = null, movingPixels = 48000, status = "";
+  let selection = null, movingPixels = 95000, status = "";
+  let lastInteraction = -Infinity, refineTimer;
   let backend = "", fps = 0, frames = 0, measuredAt = 0;
 
-  function setBackend(next) {
+  function setBackend(next, detail) {
     if (next === backend) return;
     backend = next;
-    movingPixels = backend === "D3D11" ? 180000 : 48000;
+    movingPixels = backend === "D3D11" ? 180000 : 95000;
     gpuButton.disabled = backend !== "D3D11";
     if (backend !== "D3D11") {
       gpuMode = false;
       viewer.classList.remove("gpu-1440");
       gpuButton.setAttribute("aria-pressed", "false");
-      setStatus(gpuStatus, "Direct3D недоступен. Включён программный рендер.");
+      setStatus(gpuStatus, "Direct3D недоступен. Включён CPU." + (detail ? " " + detail : ""));
     } else {
       setStatus(gpuStatus);
       scheduleFrame();
@@ -1596,10 +1600,19 @@ function makeNativeRenderer() {
   }
 
   function draw() {
+    const now = performance.now();
     const moving = Boolean(keys.size || look || drag);
+    if (moving) lastInteraction = now;
+    clearTimeout(refineTimer);
+    const preview = moving || now - lastInteraction < 200;
+    if (preview) {
+      refineTimer = setTimeout(() => {
+        if (output.isConnected && !keys.size && !look && !drag) scheduleFrame();
+      }, 220);
+    }
     const hardware = backend === "D3D11";
-    const budget = moving ? movingPixels : hardware ? 1600000 : 245000;
-    const scale = Math.min(1, Math.sqrt(budget / (width * height)), (hardware ? 2560 : 640) / width, (hardware ? 1440 : 440) / height);
+    const budget = preview ? movingPixels : hardware ? 1600000 : 900000;
+    const scale = Math.min(1, Math.sqrt(budget / (width * height)), (hardware ? 2560 : 1280) / width, (hardware ? 1440 : 900) / height);
     const w = gpuMode ? 2560 : Math.max(1, Math.floor(width * scale));
     const h = gpuMode ? 1440 : Math.max(1, Math.floor(height * scale));
     const pixels = w * h;
@@ -1632,7 +1645,10 @@ function makeNativeRenderer() {
       body: JSON.stringify(request), signal: AbortSignal.timeout(8000) })
       .then(response => {
         const next = response.headers.get("X-RayLab-Backend");
-        if (next) setBackend(next);
+        if (next) {
+          const detail = response.headers.get("X-RayLab-Detail");
+          setBackend(next, detail ? decodeURIComponent(detail.replaceAll("+", " ")) : "");
+        }
         if (response.status === 409 && next === "CPU") {
           scheduleFrame();
           return null;
@@ -1669,7 +1685,7 @@ function makeNativeRenderer() {
           const elapsed = Math.max(1, performance.now() - start);
           const target = hardware ? 14 : 30;
           movingPixels = clamp(movingPixels * clamp(target / elapsed, .65, 1.2),
-            hardware ? 110000 : 18000, hardware ? 1800000 : 105000);
+            hardware ? 110000 : 70000, hardware ? 1800000 : 190000);
         }
       })
       .catch(error => { if (output.isConnected) { failure = error; scheduleFrame(); } })
