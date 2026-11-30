@@ -311,7 +311,7 @@ func (r *d3dRenderer) draw(s *renderScene) ([]byte, error) {
 	ctx.call(setShader, uintptr(unsafe.Pointer(r.shader)), 0, 0)
 	ctx.call(setConstantBuffers, 0, 1, uintptr(unsafe.Pointer(&r.constants)))
 	ctx.call(setUnorderedAccessViews, 0, 1, uintptr(unsafe.Pointer(&r.view)), 0)
-	ctx.call(dispatch, uintptr((s.Width+7)/8), uintptr((s.Height+7)/8), 1)
+	ctx.call(dispatch, uintptr((s.Width+7)/8), uintptr((s.Height+3)/4), 1)
 	var noView *d3dObject
 	ctx.call(setUnorderedAccessViews, 0, 1, uintptr(unsafe.Pointer(&noView)), 0)
 	ctx.call(copyResource, uintptr(unsafe.Pointer(r.readback)), uintptr(unsafe.Pointer(r.output)))

@@ -129,24 +129,26 @@ struct Ray {
     int depth;
 };
 
-float3 trace(float3 origin, float3 direction, Hit first) {
-    // Shader Model 5 supports dynamic indexes on vector temporaries. FXC
-    // requires unrolling when dynamically indexing an array of structures.
-    float4 origins[16];
-    float4 directions[16];
-    float4 energies[16];
-    origins[0] = float4(origin, 0);
-    directions[0] = float4(direction, 0);
-    energies[0] = float4(1, 1, 1, 0);
+// Each of the 32 threads owns a disjoint 16-slot stack. FXC can index
+// group memory without unrolling the ray traversal loop.
+groupshared float4 origins[512];
+groupshared float4 directions[512];
+groupshared float4 energies[512];
+
+float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex) {
+    uint stackStart = threadIndex * 16;
+    origins[stackStart] = float4(origin, 0);
+    directions[stackStart] = float4(direction, 0);
+    energies[stackStart] = float4(1, 1, 1, 0);
     int count = 1;
     float3 result = 0;
     [loop] for (int steps = 0; steps < 128 && count > 0; ++steps) {
         --count;
         Ray ray;
-        ray.origin = origins[count].xyz;
-        ray.direction = directions[count].xyz;
-        ray.energy = energies[count].xyz;
-        ray.depth = (int)origins[count].w;
+        ray.origin = origins[stackStart + count].xyz;
+        ray.direction = directions[stackStart + count].xyz;
+        ray.energy = energies[stackStart + count].xyz;
+        ray.depth = (int)origins[stackStart + count].w;
         Hit hit = first;
         if (ray.depth != 0) hit = intersectScene(ray.origin, ray.direction, 100);
         [loop] for (int hop = 0; hop < 4 && hit.id >= 0; ++hop) {
@@ -198,9 +200,9 @@ float3 trace(float3 origin, float3 direction, Hit first) {
             transmitted.depth = ray.depth + 1;
             float3 energy = transmitted.energy;
             if (count < 15 && max(energy.x, max(energy.y, energy.z)) >= .005) {
-                origins[count] = float4(transmitted.origin, transmitted.depth);
-                directions[count] = float4(transmitted.direction, 0);
-                energies[count] = float4(transmitted.energy, 0);
+                origins[stackStart + count] = float4(transmitted.origin, transmitted.depth);
+                directions[stackStart + count] = float4(transmitted.direction, 0);
+                energies[stackStart + count] = float4(transmitted.energy, 0);
                 ++count;
             }
         }
@@ -211,17 +213,17 @@ float3 trace(float3 origin, float3 direction, Hit first) {
         reflected.depth = ray.depth + 1;
         float3 energy = reflected.energy;
         if (max(energy.x, max(energy.y, energy.z)) >= .005) {
-                origins[count] = float4(reflected.origin, reflected.depth);
-                directions[count] = float4(reflected.direction, 0);
-                energies[count] = float4(reflected.energy, 0);
+                origins[stackStart + count] = float4(reflected.origin, reflected.depth);
+                directions[stackStart + count] = float4(reflected.direction, 0);
+                energies[stackStart + count] = float4(reflected.energy, 0);
                 ++count;
             }
     }
     return result;
 }
 
-[numthreads(8, 8, 1)]
-void main(uint3 thread : SV_DispatchThreadID) {
+[numthreads(8, 4, 1)]
+void main(uint3 thread : SV_DispatchThreadID, uint threadIndex : SV_GroupIndex) {
     if (thread.x >= frame.x || thread.y >= frame.y) return;
     float2 uv = (float2(thread.xy) + .5) / float2(frame.xy) * 2 - 1;
     uv.y = -uv.y;
@@ -233,7 +235,7 @@ void main(uint3 thread : SV_DispatchThreadID) {
         direction = normalize(forward.xyz + right.xyz * (.625 * uv.x * frame.x / frame.y) + up.xyz * (.625 * uv.y));
     }
     Hit hit = intersectScene(eye.xyz, direction, 100);
-    float3 color = trace(eye.xyz, direction, hit);
+    float3 color = trace(eye.xyz, direction, hit, threadIndex);
     uint id = hit.id < 0 ? 0 : (uint)objects[hit.id].transfer.z;
     if (id == 0 && hit.id >= 0) id = (uint)(hit.id + 1);
     if (id > 0 && id == frame.w) color = .88 * color + .035;
