@@ -1,0 +1,208 @@
+struct Object {
+    float4 center;
+    float4 extent;
+    float4 color;
+    float4 optics;
+};
+cbuffer Scene : register(b0) {
+    uint4 frame; // width, height, object count, selected ID + 1
+    float4 eye;
+    float4 right; // w: panoramic projection
+    float4 up;
+    float4 forward;
+    Object objects[36];
+};
+RWBuffer<uint> pixels : register(u0);
+static const float epsilon = 0.002;
+
+struct Hit {
+    float distance;
+    int id;
+    float3 normal;
+};
+
+Hit intersectScene(float3 origin, float3 direction, float limit) {
+    Hit hit;
+    hit.distance = limit;
+    hit.id = -1;
+    hit.normal = 0;
+    float3 inverse = lerp(-1.0, 1.0, step(0.0, direction)) / max(abs(direction), 0.0000001);
+    [loop] for (uint i = 0; i < frame.z; ++i) {
+        Object object = objects[i];
+        float3 q = origin - object.center.xyz;
+        float3 e = object.extent.xyz;
+        int shape = (int)object.center.w;
+        float distance;
+        float3 normal = 0;
+        if (shape >= 2) {
+            if (abs(direction.z) < 0.000001) continue;
+            distance = -q.z / direction.z;
+            float2 uv = abs(q.xy + direction.xy * distance);
+            if (any(uv > e.xy) || (shape == 3 && dot(uv, uv) > e.x * e.x)) continue;
+        } else if (shape == 1) {
+            float3 a = (-e - q) * inverse;
+            float3 b = ( e - q) * inverse;
+            float3 low = min(a, b), high = max(a, b);
+            float near = max(low.x, max(low.y, low.z));
+            float far = min(high.x, min(high.y, high.z));
+            if (near > far) continue;
+            distance = near > epsilon ? near : far;
+            if (distance <= epsilon || distance >= hit.distance) continue;
+            float3 f = (q + direction * distance) / e;
+            float3 d = abs(f);
+            if (d.x >= d.y && d.x >= d.z) normal.x = sign(f.x);
+            else if (d.y >= d.z) normal.y = sign(f.y);
+            else normal.z = sign(f.z);
+        } else {
+            float3 d = direction / e;
+            q /= e;
+            float a = dot(d, d), b = dot(q, d);
+            float discriminant = b*b - a * (dot(q, q) - 1);
+            if (discriminant < 0) continue;
+            float root = sqrt(discriminant);
+            distance = (-b - root) / a;
+            if (distance <= epsilon) distance = (-b + root) / a;
+            if (distance <= epsilon || distance >= hit.distance) continue;
+            normal = normalize((q + d * distance) / e);
+        }
+        if (distance > epsilon && distance < hit.distance) {
+            hit.distance = distance;
+            hit.id = (int)i;
+            hit.normal = normal;
+        }
+    }
+    return hit;
+}
+
+float3 portalShift(Object portal) {
+    return objects[(int)portal.extent.w].center.xyz - portal.center.xyz;
+}
+
+float3 lightAlong(float3 surfacePoint, float3 normal, Object source, int lightID, int gate, float3 shift) {
+    float3 delta = source.center.xyz - shift - surfacePoint;
+    float distance2 = dot(delta, delta);
+    if (distance2 < epsilon) return 0;
+    float distance = sqrt(distance2);
+    float3 direction = delta / distance;
+    float cosine = dot(normal, direction);
+    if (cosine <= 0) return 0;
+    Hit hit = intersectScene(surfacePoint, direction, distance);
+    if (gate >= 0) {
+        if (hit.id != gate) return 0;
+        float step = hit.distance + 2 * epsilon;
+        hit = intersectScene(surfacePoint + direction * step + shift, direction, distance - step);
+    }
+    float transmission = 1;
+    if (hit.id >= 0 && hit.id != lightID) {
+        Object obstacle = objects[hit.id];
+        transmission = obstacle.optics.y * (1 - obstacle.optics.x);
+    }
+    float extent = max(source.extent.x, max(source.extent.y, source.extent.z));
+    return source.color.rgb * (5 * cosine * source.color.w * extent * transmission / (2 + distance2));
+}
+
+float3 lighting(float3 surfacePoint, float3 normal, int surface) {
+    float3 color = 0;
+    [loop] for (uint i = 0; i < frame.z; ++i) {
+        Object source = objects[i];
+        if (source.color.w <= 0 || (int)i == surface) continue;
+        color += lightAlong(surfacePoint, normal, source, (int)i, -1, 0);
+        [loop] for (uint gate = 0; gate < frame.z; ++gate) {
+            Object portal = objects[gate];
+            if (portal.center.w < 2) continue;
+            color += lightAlong(surfacePoint, normal, source, (int)i, (int)gate, portalShift(portal));
+        }
+    }
+    return color;
+}
+
+struct Ray {
+    float3 origin;
+    float3 direction;
+    float3 energy;
+    int depth;
+};
+
+float3 trace(float3 origin, float3 direction, Hit first) {
+    Ray stack[4];
+    stack[0].origin = origin;
+    stack[0].direction = direction;
+    stack[0].energy = 1;
+    stack[0].depth = 0;
+    int count = 1;
+    float3 result = 0;
+    [loop] for (int steps = 0; steps < 10 && count > 0; ++steps) {
+        Ray ray = stack[--count];
+        Hit hit = first;
+        if (ray.depth != 0) hit = intersectScene(ray.origin, ray.direction, 100);
+        [loop] for (int hop = 0; hop < 4 && hit.id >= 0; ++hop) {
+            Object gate = objects[hit.id];
+            if (gate.center.w < 2) break;
+            float3 position = ray.origin + ray.direction * hit.distance;
+            float2 local = abs(position.xy - gate.center.xy) / gate.extent.xy;
+            float edge = gate.center.w == 3 ? length(local) : max(local.x, local.y);
+            if (edge > .95) {
+                result += ray.energy * gate.color.rgb;
+                hit.id = -1;
+                break;
+            }
+            ray.origin = position + portalShift(gate) + ray.direction * (2 * epsilon);
+            hit = intersectScene(ray.origin, ray.direction, 100);
+        }
+        if (hit.id < 0) continue;
+        Object object = objects[hit.id];
+        if (object.center.w >= 2) continue;
+        float3 surfacePoint = ray.origin + ray.direction * hit.distance;
+        bool front = dot(ray.direction, hit.normal) < 0;
+        float3 normal = front ? hit.normal : -hit.normal;
+        float3 bias = normal * (2 * epsilon);
+        float glass = (1 - object.optics.x) * object.optics.y;
+        float diffuse = 1 - object.optics.x - glass;
+        result += ray.energy * object.color.rgb * (4 * object.color.w);
+        if (diffuse > .001)
+            result += ray.energy * object.color.rgb * diffuse * lighting(surfacePoint + bias, normal, hit.id);
+        if (ray.depth >= 3) continue;
+        float cosine = saturate(-dot(ray.direction, normal));
+        float3 transmitted = refract(ray.direction, normal, front ? (1.0 / 1.5) : 1.5);
+        float fresnel = dot(transmitted, transmitted) < .5 ? 1 : .04 + .96 * pow(1 - cosine, 5);
+        float reflection = object.optics.x + glass * fresnel;
+        float transmission = glass * (1 - fresnel);
+        if (reflection > .06 && count < 4) {
+            Ray bounce;
+            bounce.origin = surfacePoint + bias;
+            bounce.direction = reflect(ray.direction, normal);
+            bounce.energy = ray.energy * reflection;
+            bounce.depth = ray.depth + 1;
+            stack[count++] = bounce;
+        }
+        if (transmission > .02 && count < 4) {
+            Ray bounce;
+            bounce.origin = surfacePoint - bias;
+            bounce.direction = transmitted;
+            bounce.energy = ray.energy * transmission * (.6 + .4 * object.color.rgb);
+            bounce.depth = ray.depth + 1;
+            stack[count++] = bounce;
+        }
+    }
+    return result;
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 thread : SV_DispatchThreadID) {
+    if (thread.x >= frame.x || thread.y >= frame.y) return;
+    float2 uv = (float2(thread.xy) + .5) / float2(frame.xy) * 2 - 1;
+    uv.y = -uv.y;
+    float3 direction;
+    if (right.w > .5) {
+        float yaw = uv.x * 3.14159265, pitch = uv.y * 1.57079633;
+        direction = forward.xyz * (cos(yaw)*cos(pitch)) + right.xyz * (sin(yaw)*cos(pitch)) + up.xyz * sin(pitch);
+    } else {
+        direction = normalize(forward.xyz + right.xyz * (.625 * uv.x * frame.x / frame.y) + up.xyz * (.625 * uv.y));
+    }
+    Hit hit = intersectScene(eye.xyz, direction, 100);
+    float3 color = trace(eye.xyz, direction, hit);
+    uint id = (uint)(hit.id + 1);
+    if (id > 0 && id == frame.w) color = .88 * color + .035;
+    uint3 rgb = (uint3)(255 * sqrt(saturate(color / (1 + color))));
+    pixels[thread.y * frame.x + thread.x] = rgb.r | (rgb.g << 8) | (rgb.b << 16) | (id << 24);
+}

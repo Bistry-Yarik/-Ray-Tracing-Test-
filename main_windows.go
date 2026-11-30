@@ -42,6 +42,7 @@ func main() {
 		return
 	}
 	desktopScene := bytes.Replace(sceneHTML, []byte(`<html lang="ru">`), []byte(`<html lang="ru" data-desktop>`), 1)
+	render := makeDesktopRenderer()
 	server := &http.Server{
 		ReadHeaderTimeout: 5 * time.Second,
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -50,7 +51,7 @@ func main() {
 				return
 			}
 			if r.URL.Path == "/frame" {
-				serveNativeFrame(w, r)
+				serveNativeFrame(w, r, render)
 				return
 			}
 			if r.Method != http.MethodGet {

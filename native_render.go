@@ -299,7 +299,7 @@ func renderFrame(s *renderScene) []byte {
 }
 
 func (s *renderScene) valid() bool {
-	if s.Width < 1 || s.Width > 640 || s.Height < 1 || s.Height > 440 || len(s.Objects) > 36 {
+	if s.Width < 1 || s.Width > 2560 || s.Height < 1 || s.Height > 1440 || len(s.Objects) > 36 {
 		return false
 	}
 	for _, o := range s.Objects {
@@ -317,7 +317,7 @@ func (s *renderScene) valid() bool {
 
 var nativeFrameSlot = make(chan struct{}, 1)
 
-func serveNativeFrame(w http.ResponseWriter, r *http.Request) {
+func serveNativeFrame(w http.ResponseWriter, r *http.Request, render func(*renderScene) ([]byte, string, error)) {
 	if r.Method != http.MethodPost || r.Header.Get("Content-Type") != "application/json" || r.Header.Get("Origin") != "http://"+r.Host {
 		http.Error(w, "Invalid frame request", http.StatusForbidden)
 		return
@@ -334,7 +334,13 @@ func serveNativeFrame(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Busy", http.StatusServiceUnavailable)
 		return
 	}
+	frame, backend, err := render(&scene)
+	w.Header().Set("X-RayLab-Backend", backend)
+	if err != nil {
+		http.Error(w, "Frame backend unavailable", http.StatusConflict)
+		return
+	}
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
-	_, _ = w.Write(renderFrame(&scene))
+	_, _ = w.Write(frame)
 }
