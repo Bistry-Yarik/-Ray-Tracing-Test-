@@ -69,12 +69,14 @@ h1, h2, p { margin: 0; }
 }
 canvas { display: block; width: 100%; height: 100%; cursor: crosshair; }
 canvas:focus-visible { outline-offset: -3px; }
-.reticle {
-  display: none; pointer-events: none; position: absolute; top: 50%; left: 50%;
-  width: 7px; height: 7px; transform: translate(-50%, -50%); border-radius: 100%;
-  border: 1px solid white; box-shadow: 0 0 2px black, inset 0 0 2px black;
-}
-.viewer.locked .reticle { display: block; }
+.viewer-footer button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+.gizmo { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.gizmo-line { position: absolute; top: 0; left: 0; height: 2px; transform-origin: left center; background: currentColor; }
+.gizmo-line:nth-child(1) { color: #ff7575; }
+.gizmo-line:nth-child(2) { color: #bbfc88; }
+.gizmo-line:nth-child(3) { color: #89caff; }
+.gizmo-line button { pointer-events: auto; touch-action: none; position: absolute; right: 0; top: 50%; transform: translate(50%, -50%); border: 0; padding: 2px 5px; color: inherit; background: #14171ce6; border-radius: 5px; cursor: grab; }
+
 .scene-error { position: absolute; inset: 0; display: grid; place-content: center; padding: 24px; text-align: center; }
 .viewer-footer { flex-wrap: wrap; }
 .control-hint { display: flex; flex-wrap: wrap; align-items: center; gap: 3px; color: var(--muted); font-size: 12px; }
@@ -90,7 +92,6 @@ kbd {
 }
 .button:hover:not(:disabled) { filter: brightness(1.13); }
 .secondary { border-color: var(--line); }
-.capture { border-color: #405032; color: var(--accent); background: #252e22; }
 .primary { background: var(--accent); color: var(--accent-text); white-space: nowrap; }
 .primary span { margin-right: 3px; font-size: 15px; line-height: 1; }
 .sidebar { display: grid; gap: 16px; }
@@ -134,8 +135,6 @@ input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid
 .coordinates { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 6px; margin-top: 9px; }
 .coordinates label { display: grid; gap: 4px; }
 .coordinates input { width: 100%; padding: 6px; }
-.editor-status, .input-status { color: #ffb8a6; font-size: 12px; line-height: 1.45; margin-top: 8px; }
-.input-status { margin: 0 16px 12px; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 @media (max-width: 820px) {
   .workspace { grid-template-columns: minmax(0, 1fr); }
@@ -168,19 +167,18 @@ input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid
         </div>
       </div>
       <div class="stage">
-        <canvas id="scene" tabindex="0" aria-label="3D-сцена. Нажмите Enter, чтобы захватить курсор"></canvas>
-        <span class="reticle" aria-hidden="true"></span>
+        <canvas id="scene" tabindex="0" aria-label="3D-сцена. Удерживайте правую кнопку мыши для поворота камеры"></canvas>
+        <div id="gizmo" class="gizmo" hidden><span class="gizmo-line"><button type="button"></button></span><span class="gizmo-line"><button type="button"></button></span><span class="gizmo-line"><button type="button"></button></span></div>
         <div id="scene-error" class="scene-error" role="alert" hidden></div>
       </div>
       <div class="viewer-footer">
         <div class="control-hint">
           <kbd>W</kbd><kbd>A</kbd><kbd>S</kbd><kbd>D</kbd><span>движение</span>
           <span class="hint-divider"></span><kbd>ЛКМ</kbd><span>выбрать объект</span>
-          <span class="hint-divider"></span><kbd>Esc</kbd><span>освободить мышь</span>
+          <span class="hint-divider"></span><kbd>ПКМ</kbd><span>поворот камеры</span>
         </div>
-        <button type="button" class="button capture" id="capture">Захватить мышь</button>
+        <div><button type="button" class="button secondary" id="move-tool" aria-pressed="false">E · Перемещение</button> <button type="button" class="button secondary" id="scale-tool" aria-pressed="false">Q · Масштаб</button></div>
       </div>
-      <p id="input-status" class="input-status" role="status" hidden></p>
     </section>
 
     <aside class="sidebar" aria-label="Редактор сцены">
@@ -598,9 +596,7 @@ const viewer = canvas.closest(".viewer");
 const objectList = byId("objects");
 const properties = byId("properties");
 const addButton = byId("add-object");
-const captureButton = byId("capture");
 const editorStatus = byId("editor-status");
-const inputStatus = byId("input-status");
 const positionInputs = ["x", "y", "z"].map((axis) => byId("position-" + axis));
 const sizeInput = byId("size");
 const colorInput = byId("color");
@@ -860,69 +856,125 @@ byId("reset-camera").addEventListener("click", () => {
   scheduleFrame();
 });
 
-function hasPointerLock() {
-  return document.pointerLockElement === canvas;
+const gizmo = byId("gizmo");
+const toolButtons = [byId("move-tool"), byId("scale-tool")];
+let tool = null;
+let look = null;
+let drag = null;
+let handles = [];
+
+function setTool(next) {
+  tool = tool === next ? null : next;
+  toolButtons.forEach((button, index) => button.setAttribute("aria-pressed", String(tool === index)));
+  updateGizmo();
 }
 
-function pointerError() {
-  if (!hasPointerLock() && renderer) {
-    setStatus(inputStatus, "Браузер не захватил мышь. Нажмите на сцену, чтобы повторить.");
-  }
+toolButtons.forEach((button, index) => button.addEventListener("click", () => {
+  canvas.focus({ preventScroll: true });
+  setTool(index);
+}));
+
+function project(point, bounds, axes) {
+  const delta = point.map((value, index) => value - camera.position[index]);
+  const dot = (axis) => axis.reduce((sum, value, index) => sum + value * delta[index], 0);
+  const x = dot(axes.right), y = dot(axes.up), z = dot(axes.forward);
+  const distance = Math.hypot(x, y, z);
+  if (distance < 0.001 || (!panorama && z <= 0.05)) return null;
+  const u = panorama ? Math.atan2(x, z) / Math.PI : x / (z * 0.625 * bounds.width / bounds.height);
+  const v = panorama ? Math.asin(clamp(y / distance, -1, 1)) * 2 / Math.PI : y / (z * 0.625);
+  return [(u + 1) * bounds.width / 2, (1 - v) * bounds.height / 2];
 }
 
-function togglePointer() {
-  if (!renderer) return;
-  if (hasPointerLock()) {
-    document.exitPointerLock();
-    return;
-  }
-  setStatus(inputStatus);
-  if (!canvas.requestPointerLock) {
-    setStatus(inputStatus, "В этом браузере захват мыши недоступен.");
-    return;
-  }
-  try {
-    canvas.requestPointerLock()?.catch(pointerError);
-  } catch {
-    pointerError();
-  }
-}
-
-captureButton.addEventListener("click", togglePointer);
-canvas.addEventListener("click", (event) => {
-  if (!renderer) return;
-  const locked = hasPointerLock();
+function updateGizmo() {
+  gizmo.hidden = !selected || tool === null || !!look || !renderer;
+  if (gizmo.hidden) return;
   const bounds = canvas.getBoundingClientRect();
-  const x = locked ? 0.5 : (event.clientX - bounds.left) / bounds.width;
-  const y = locked ? 0.5 : (event.clientY - bounds.top) / bounds.height;
-  if (!selectObject(renderer.pick(x, y)) && !locked) togglePointer();
+  const axes = cameraAxes();
+  const origin = project(selected.position, bounds, axes);
+  gizmo.hidden = !origin || origin[0] < 0 || origin[0] > bounds.width
+    || origin[1] < 0 || origin[1] > bounds.height;
+  if (gizmo.hidden) return;
+  const distance = Math.hypot(...selected.position.map((value, index) => value - camera.position[index]));
+  const step = Math.max(0.2, distance * 0.17);
+  handles = ["X", "Y", "Z"].map((_, axis) => {
+    const point = selected.position.map((value, index) => value + (index === axis ? step : 0));
+    const end = project(point, bounds, axes);
+    if (!end) return null;
+    const dx = end[0] - origin[0], dy = end[1] - origin[1];
+    const length = Math.hypot(dx, dy);
+    if (length < 5 || length > bounds.width / 2) return null;
+    return { dx: dx / length, dy: dy / length, length, units: step / length };
+  });
+  [...gizmo.children].forEach((line, axis) => {
+    const handle = handles[axis];
+    line.hidden = !handle;
+    if (!handle) return;
+    line.style.transform = `translate(${origin[0]}px, ${origin[1]}px) rotate(${Math.atan2(handle.dy, handle.dx)}rad)`;
+    line.style.width = handle.length + "px";
+    line.firstElementChild.textContent = tool === 0 ? "➤" : "●";
+    line.firstElementChild.setAttribute("aria-label", (tool === 0 ? "Переместить по " : "Масштабировать: ручка ") + "XYZ"[axis]);
+  });
+}
+
+[...gizmo.children].forEach((line, axis) => {
+  const button = line.firstElementChild;
+  button.addEventListener("pointerdown", (event) => {
+    if (event.button !== 0 || !selected || look || !handles[axis]) return;
+    event.preventDefault();
+    button.setPointerCapture(event.pointerId);
+    drag = { ...handles[axis], axis, object: selected, position: [...selected.position],
+      size: selected.size, tool, x: event.clientX, y: event.clientY, id: event.pointerId };
+  });
+  button.addEventListener("lostpointercapture", () => { drag = null; });
 });
-canvas.addEventListener("keydown", (event) => {
-  if (!hasPointerLock() && event.code === "Enter") togglePointer();
+
+canvas.addEventListener("contextmenu", (event) => event.preventDefault());
+canvas.addEventListener("pointerdown", (event) => {
+  if (event.button !== 2 || !renderer || drag) return;
+  event.preventDefault();
+  canvas.focus({ preventScroll: true });
+  look = { id: event.pointerId, x: event.clientX, y: event.clientY };
 });
-document.addEventListener("pointerlockerror", pointerError);
-document.addEventListener("pointerlockchange", () => {
-  const locked = hasPointerLock();
-  if (!locked) keys.clear();
-  viewer.classList.toggle("locked", locked);
-  captureButton.textContent = locked ? "Освободить мышь" : "Захватить мышь";
-  if (locked) {
-    canvas.focus({ preventScroll: true });
-    setStatus(inputStatus);
+canvas.addEventListener("click", (event) => {
+  if (!renderer || look) return;
+  canvas.focus({ preventScroll: true });
+  const bounds = canvas.getBoundingClientRect();
+  selectObject(renderer.pick((event.clientX - bounds.left) / bounds.width,
+    (event.clientY - bounds.top) / bounds.height));
+});
+
+window.addEventListener("pointermove", (event) => {
+  if (look?.id === event.pointerId) {
+    if (!(event.buttons & 2)) { look = null; return; }
+    camera.yaw = (camera.yaw + (event.clientX - look.x) * 0.0024) % (2 * Math.PI);
+    camera.pitch = clamp(camera.pitch - (event.clientY - look.y) * 0.0024, -1.55, 1.55);
+    look.x = event.clientX;
+    look.y = event.clientY;
+  } else if (drag?.id === event.pointerId && drag.object === selected) {
+    const offset = ((event.clientX - drag.x) * drag.dx + (event.clientY - drag.y) * drag.dy) * drag.units;
+    if (drag.tool === 0) selected.position[drag.axis] = drag.position[drag.axis] + offset;
+    else selected.size = clamp(drag.size + offset, 0.2, 2.45);
+    constrainPosition(selected);
+    sceneDirty = true;
+    showProperties();
   }
 });
 
-document.addEventListener("mousemove", (event) => {
-  if (!hasPointerLock() || (!event.movementX && !event.movementY)) return;
-  camera.yaw = (camera.yaw + event.movementX * 0.0024) % (2 * Math.PI);
-  camera.pitch = clamp(camera.pitch - event.movementY * 0.0024, -1.55, 1.55);
-  scheduleFrame();
-});
-
+function endPointer(event) {
+  if (look?.id === event.pointerId && (event.type === "pointercancel" || !(event.buttons & 2))) look = null;
+  if (drag?.id === event.pointerId) drag = null;
+}
+window.addEventListener("pointerup", endPointer);
+window.addEventListener("pointercancel", endPointer);
+window.addEventListener("blur", () => { look = null; drag = null; });
 document.addEventListener("keydown", (event) => {
-  if (!hasPointerLock()) return;
-  if (event.code === "Escape") {
-    document.exitPointerLock();
+  if (event.target !== canvas && event.target !== document.body) return;
+  if (event.code === "Escape") { look = null; drag = null; tool = null;
+    toolButtons.forEach((button) => button.setAttribute("aria-pressed", "false"));
+    keys.clear(); return; }
+  if (event.code === "KeyE" || event.code === "KeyQ") {
+    event.preventDefault();
+    if (!event.repeat && !drag) setTool(event.code === "KeyE" ? 0 : 1);
     return;
   }
   if (!MOVEMENT_KEYS.includes(event.code)) return;
@@ -930,10 +982,13 @@ document.addEventListener("keydown", (event) => {
   keys.add(event.code);
   scheduleFrame();
 });
+
 document.addEventListener("keyup", (event) => keys.delete(event.code));
 window.addEventListener("blur", () => keys.clear());
 document.addEventListener("visibilitychange", () => {
   keys.clear();
+  look = null;
+  drag = null;
   if (document.hidden) stopFrame();
   else scheduleFrame();
 });
@@ -1116,6 +1171,7 @@ function drawFrame(now) {
   try {
     renderer.resize(pixelWidth, pixelHeight);
     renderer.draw();
+    updateGizmo();
   } catch (error) {
     showRenderError(error);
     return;
@@ -1126,8 +1182,8 @@ function drawFrame(now) {
 
 function showRenderError(error) {
   renderer = null;
+  gizmo.hidden = true;
   viewer.classList.add("failed");
-  captureButton.disabled = true;
   console.error(error);
   setStatus(byId("scene-error"), error.message.startsWith("WebGL 2 недоступен")
     ? error.message
@@ -1136,10 +1192,9 @@ function showRenderError(error) {
 
 canvas.addEventListener("webglcontextlost", (event) => {
   event.preventDefault();
-  if (hasPointerLock()) document.exitPointerLock();
   stopFrame();
   renderer = null;
-  captureButton.disabled = true;
+  gizmo.hidden = true;
   viewer.classList.add("failed");
   setStatus(byId("scene-error"), "Контекст WebGL потерян. Ожидание восстановления…");
 });
@@ -1149,7 +1204,6 @@ function startRenderer() {
   try {
     renderer = makeRenderer();
     sceneDirty = true;
-    captureButton.disabled = false;
     viewer.classList.remove("failed");
     setStatus(byId("scene-error"));
     scheduleFrame();
