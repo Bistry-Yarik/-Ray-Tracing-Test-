@@ -72,9 +72,9 @@ canvas:focus-visible { outline-offset: -3px; }
 .viewer-footer button[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
 .gizmo { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
 .gizmo-line { position: absolute; top: 0; left: 0; height: 2px; transform-origin: left center; background: currentColor; }
-.gizmo-line:nth-child(1) { color: #ff7575; }
-.gizmo-line:nth-child(2) { color: #bbfc88; }
-.gizmo-line:nth-child(3) { color: #89caff; }
+.gizmo-line:nth-child(1), .gizmo-line:nth-child(4) { color: #ff7575; }
+.gizmo-line:nth-child(2), .gizmo-line:nth-child(5) { color: #bbfc88; }
+.gizmo-line:nth-child(3), .gizmo-line:nth-child(6) { color: #89caff; }
 .gizmo-line button { pointer-events: auto; touch-action: none; position: absolute; right: 0; top: 50%; transform: translate(50%, -50%); border: 0; padding: 2px 5px; color: inherit; background: #14171ce6; border-radius: 5px; cursor: grab; }
 
 .scene-error { position: absolute; inset: 0; display: grid; place-content: center; padding: 24px; text-align: center; }
@@ -168,7 +168,7 @@ input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid
       </div>
       <div class="stage">
         <canvas id="scene" tabindex="0" aria-label="3D-сцена. Удерживайте правую кнопку мыши для поворота камеры"></canvas>
-        <div id="gizmo" class="gizmo" hidden><span class="gizmo-line"><button type="button"></button></span><span class="gizmo-line"><button type="button"></button></span><span class="gizmo-line"><button type="button"></button></span></div>
+        <div id="gizmo" class="gizmo" hidden><span class="gizmo-line"><button type="button"></button></span><span class="gizmo-line"><button type="button"></button></span><span class="gizmo-line"><button type="button"></button></span><span class="gizmo-line"><button type="button"></button></span><span class="gizmo-line"><button type="button"></button></span><span class="gizmo-line"><button type="button"></button></span></div>
         <div id="scene-error" class="scene-error" role="alert" hidden></div>
       </div>
       <div class="viewer-footer">
@@ -244,16 +244,11 @@ const pathSource = `#version 300 es
 precision highp float;
 precision highp int;
 
-const int MAX_OBJECTS = 24;
+const int MAX_OBJECTS = 30;
 const int MAX_DEPTH = 6;
 const int MAX_RAYS = 20;
 const float PI = 3.14159265359;
 const float EPSILON = 0.001;
-const vec3 ROOM_MIN = vec3(-5.0, 0.0, -6.0);
-const vec3 ROOM_MAX = vec3( 5.0, 5.0,  6.0);
-const vec3 ROOM_CENTER = (ROOM_MIN + ROOM_MAX) * 0.5;
-const vec3 ROOM_HALF = (ROOM_MAX - ROOM_MIN) * 0.5;
-
 uniform vec3 uCamera;
 uniform mat3 uCameraBasis;
 uniform vec2 uResolution;
@@ -308,12 +303,6 @@ vec3 boxNormal(vec3 localPoint, vec3 halfExtent) {
 
 Hit intersectScene(vec3 origin, vec3 direction, float limit) {
   Hit hit = Hit(limit, vec3(0.0), -2);
-  vec2 room = boxDistances(origin - ROOM_CENTER, direction, ROOM_HALF);
-  if (room.y > EPSILON && room.y < limit) {
-    vec3 point = origin + direction * room.y;
-    hit = Hit(room.y, -boxNormal(point - ROOM_CENTER, ROOM_HALF), -1);
-  }
-
   for (int id = 0; id < MAX_OBJECTS; ++id) {
     if (id >= uObjectCount) break;
     vec4 geometry = uGeometry[id];
@@ -344,29 +333,15 @@ Hit intersectScene(vec3 origin, vec3 direction, float limit) {
 }
 
 Material surfaceMaterial(Hit hit, vec3 point) {
-  if (hit.id >= 0) {
-    vec4 material = uMaterial[hit.id];
-    vec3 optics = uOptics[hit.id];
-    return Material(material.rgb, material.a, optics.y, optics.z);
-  }
-
-  vec3 color = vec3(0.52, 0.54, 0.57);
-  float reflection = 0.04;
-  if (hit.normal.y > 0.5) {
+  vec4 material = uMaterial[hit.id];
+  vec3 optics = uOptics[hit.id];
+  if (hit.id == uObjectCount - 4 && hit.normal.y > 0.5) {
     vec2 tile = abs(fract(point.xz * 0.5 + 0.5) - 0.5);
     float seam = smoothstep(0.485, 0.499, max(tile.x, tile.y));
     float checker = mod(floor(point.x * 0.5 + 0.5) + floor(point.z * 0.5 + 0.5), 2.0);
-    color = vec3(0.34, 0.37, 0.42) * mix(mix(0.79, 1.0, checker), 0.51, seam);
-    reflection = 0.22;
-  } else if (hit.normal.x > 0.5) {
-    color = vec3(0.53, 0.16, 0.075);
-  } else if (hit.normal.x < -0.5) {
-    color = vec3(0.055, 0.32, 0.39);
-  } else if (abs(hit.normal.z) > 0.5) {
-    float seam = smoothstep(0.485, 0.499, abs(fract(point.y * 1.1) - 0.5));
-    color *= mix(1.0, 0.81, seam);
+    material.rgb *= mix(mix(0.79, 1.0, checker), 0.51, seam);
   }
-  return Material(color, reflection, 0.0, 0.0);
+  return Material(material.rgb, material.a, optics.y, optics.z);
 }
 
 vec3 glassTint(vec3 color) {
@@ -553,13 +528,7 @@ void main() {
   vec2 uv = gl_FragCoord.xy * 2.0 / uResolution - 1.0;
   Hit firstHit;
   vec3 color = trace(uCamera, cameraRay(uv), firstHit);
-  int selectionId = firstHit.id + 2;
-  if (firstHit.id == -1) {
-    vec3 n = firstHit.normal;
-    int axis = abs(n.x) > 0.5 ? 0 : abs(n.y) > 0.5 ? 1 : 2;
-    selectionId = MAX_OBJECTS + 2 + 2 * axis + (n[axis] < 0.0 ? 1 : 0);
-  }
-  surface = vec4(0.0, 0.0, 0.0, float(selectionId) / 255.0);
+  surface = vec4(0.0, 0.0, 0.0, float(firstHit.id + 2) / 255.0);
   pixel = vec4(color, 1.0);
 }`;
 
@@ -570,6 +539,7 @@ precision highp int;
 uniform sampler2D uImage;
 uniform sampler2D uSurface;
 uniform float uSelection;
+uniform bool uWallSelection;
 out vec4 pixel;
 
 bool isSelected(float id) {
@@ -582,7 +552,7 @@ void main() {
   color = (color * (2.51 * color + 0.03)) / (color * (2.43 * color + 0.59) + 0.14);
   color = pow(clamp(color, 0.0, 1.0), vec3(1.0 / 2.2));
   bool selectedPixel = isSelected(texelFetch(uSurface, position, 0).a);
-  if (selectedPixel && uSelection >= 26.0 / 255.0) color = mix(color, vec3(0.79, 0.98, 0.51), 0.16);
+  if (selectedPixel && uWallSelection) color = mix(color, vec3(0.79, 0.98, 0.51), 0.16);
   if (uSelection >= 0.0 && !selectedPixel) {
     ivec2 lastPixel = textureSize(uSurface, 0) - 1;
     bool nearSelection = false;
@@ -645,8 +615,40 @@ const objects = [
   createObject("sphere", [2.8, 2.78, -3.6], 0.52, { reflection: 0, emission: 28, color: "#93dbff" }, "Голубой свет"),
 ];
 let selected = objects[0];
-let selectedWall = null;
 const WALL_NAMES = ["Левая стена", "Правая стена", "Пол", "Потолок", "Дальняя стена", "Ближняя стена"];
+
+const walls = WALL_NAMES.map((name, index) => {
+  const axis = Math.floor(index / 2);
+  const side = index % 2 ? 1 : -1;
+  const position = ROOM_MIN.map((min, coordinate) => (min + ROOM_MAX[coordinate]) / 2);
+  position[axis] = (side < 0 ? ROOM_MIN : ROOM_MAX)[axis];
+  return { name, axis, side, position, type: "box", emission: 0, transparency: 0,
+    reflection: index === 2 ? 22 : 4,
+    color: ["#c76f4d", "#4299a8", "#9ea4ad", "#bfc2c7", "#bfc2c7", "#bfc2c7"][index] };
+});
+
+function wallLimits(wall) {
+  const { axis, side } = wall;
+  const objectEdges = objects.map(object => object.position[axis] + side * halfExtent(object, axis));
+  const cameraEdge = camera.position[axis] + side * 0.18;
+  return side < 0 ? [-30, Math.min(cameraEdge, ...objectEdges, ROOM_MAX[axis] - 0.4)]
+    : [Math.max(cameraEdge, ...objectEdges, ROOM_MIN[axis] + 0.4), 30];
+}
+
+function moveWall(wall, value) {
+  const coordinate = clamp(value, ...wallLimits(wall));
+  wall.position[wall.axis] = coordinate;
+  (wall.side < 0 ? ROOM_MIN : ROOM_MAX)[wall.axis] = coordinate;
+}
+
+function wallSlab(wall) {
+  const padding = 0.035;
+  const position = ROOM_MIN.map((min, axis) => (min + ROOM_MAX[axis]) / 2);
+  const extent = ROOM_MIN.map((min, axis) => (ROOM_MAX[axis] - min) / 2);
+  position[wall.axis] = wall.position[wall.axis] + wall.side * padding;
+  extent[wall.axis] = padding;
+  return { ...wall, position, extent, size: padding };
+}
 
 function halfExtent(object, axis) {
   return object.extent?.[axis] ?? object.size;
@@ -722,6 +724,9 @@ function renderObjectList() {
 function showProperties() {
   properties.hidden = !selected;
   if (!selected) return;
+  const wall = selected.axis !== undefined;
+  byId("remove-object").hidden = wall;
+  sizeInput.closest("label").hidden = wall;
   for (const slider of sliders) {
     slider.input.value = selected[slider.key];
     slider.output.value = slider.input.value + "%";
@@ -729,11 +734,17 @@ function showProperties() {
   colorInput.value = selected.color;
   byId("color-value").value = "RGB " + rgbFromHex(selected.color).join(", ");
   for (const [axis, input] of positionInputs.entries()) {
+    input.closest("label").hidden = wall && axis !== selected.axis;
+    if (wall) {
+      [input.min, input.max] = wallLimits(selected);
+      input.value = rounded(selected.position[axis]);
+      continue;
+    }
     input.min = rounded(ROOM_MIN[axis] + halfExtent(selected, axis));
     input.max = rounded(ROOM_MAX[axis] - halfExtent(selected, axis));
     input.value = rounded(selected.position[axis]);
   }
-  sizeInput.value = rounded(Math.max(...selected.position.map((_, axis) => halfExtent(selected, axis))));
+  if (!wall) sizeInput.value = rounded(Math.max(...selected.position.map((_, axis) => halfExtent(selected, axis))));
 }
 
 function rounded(value) {
@@ -742,8 +753,8 @@ function rounded(value) {
 
 function updateMaterial() {
   const row = objectList.querySelector('[data-id="' + selected.id + '"]');
-  row.querySelector(".object-shape").style.backgroundColor = selected.color;
-  row.querySelector(".object-light").hidden = selected.emission === 0;
+  if (row) row.querySelector(".object-shape").style.backgroundColor = selected.color;
+  if (row) row.querySelector(".object-light").hidden = selected.emission === 0;
   sceneDirty = true;
   scheduleFrame();
 }
@@ -772,6 +783,12 @@ function changeTransform(input, axis) {
   if (!selected) return;
   const value = input.valueAsNumber;
   if (Number.isFinite(value)) {
+    if (selected.axis !== undefined) {
+      if (axis === selected.axis) moveWall(selected, value);
+      sceneDirty = true;
+      showProperties();
+      return;
+    }
     if (axis === undefined) {
       selected.size = clamp(rounded(value), 0.2, 2.45);
       selected.extent = null;
@@ -790,13 +807,13 @@ for (const [axis, input] of positionInputs.entries()) {
 sizeInput.addEventListener("change", () => changeTransform(sizeInput));
 
 function selectObject(object) {
-  if (!objects.includes(object)) return false;
+  if (!objects.includes(object) && !walls.includes(object)) return false;
   if (selected === object) return true;
-  selectedWall = null;
   setStatus(byId("wall-status"));
   selected = object;
   objectList.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
-  objectList.querySelector('[data-id="' + object.id + '"]').setAttribute("aria-pressed", "true");
+  if (object.axis !== undefined) setStatus(byId("wall-status"), object.name);
+  objectList.querySelector('[data-id="' + object.id + '"]')?.setAttribute("aria-pressed", "true");
   showProperties();
   return true;
 }
@@ -850,7 +867,6 @@ addButton.addEventListener("click", () => {
     setStatus(editorStatus, "Нет свободного места. Переместите или уменьшите один из объектов.");
     return;
   }
-  selectedWall = null;
   setStatus(byId("wall-status"));
   selected = createObject(byId("object-type").value, position, size);
   objects.push(selected);
@@ -864,6 +880,7 @@ addButton.addEventListener("click", () => {
 
 byId("remove-object").addEventListener("click", () => {
   const index = objects.indexOf(selected);
+  if (index < 0) return;
   objects.splice(index, 1);
   selected = objects[Math.min(index, objects.length - 1)];
   setStatus(editorStatus);
@@ -923,28 +940,37 @@ function updateGizmo() {
   const bounds = canvas.getBoundingClientRect();
   const axes = cameraAxes();
   const origin = project(selected.position, bounds, axes);
-  gizmo.hidden = !origin || origin[0] < 0 || origin[0] > bounds.width
-    || origin[1] < 0 || origin[1] > bounds.height;
+  const wall = selected.axis !== undefined;
+  gizmo.hidden = !origin || (!wall && (origin[0] < 0 || origin[0] > bounds.width
+    || origin[1] < 0 || origin[1] > bounds.height));
   if (gizmo.hidden) return;
   const distance = Math.hypot(...selected.position.map((value, index) => value - camera.position[index]));
   const step = Math.max(0.2, distance * 0.17);
-  handles = ["X", "Y", "Z"].map((_, axis) => {
-    const point = selected.position.map((value, index) => value + (index === axis ? step : 0));
+  handles = [0, 1, 2, 3, 4, 5].map((index) => {
+    const axis = index % 3;
+    const sign = index < 3 ? 1 : -1;
+    if (selected.axis !== undefined && (tool !== 0 || selected.axis !== axis)) return null;
+    const point = selected.position.map((value, index) => value + (index === axis ? sign * step : 0));
     const end = project(point, bounds, axes);
     if (!end) return null;
     const dx = end[0] - origin[0], dy = end[1] - origin[1];
     const length = Math.hypot(dx, dy);
     if (length < 5 || length > bounds.width / 2) return null;
-    return { dx: dx / length, dy: dy / length, length, units: step / length };
+    return { axis, sign, dx: dx / length, dy: dy / length, length, units: step / length };
   });
+  const anchor = wall ? origin.map((value, axis) => {
+    const size = axis === 0 ? bounds.width : bounds.height;
+    const margin = Math.min(80, size / 3);
+    return clamp(value, margin, size - margin);
+  }) : origin;
   [...gizmo.children].forEach((line, axis) => {
     const handle = handles[axis];
     line.hidden = !handle;
     if (!handle) return;
-    line.style.transform = `translate(${origin[0]}px, ${origin[1]}px) rotate(${Math.atan2(handle.dy, handle.dx)}rad)`;
+    line.style.transform = `translate(${anchor[0]}px, ${anchor[1]}px) rotate(${Math.atan2(handle.dy, handle.dx)}rad)`;
     line.style.width = handle.length + "px";
     line.firstElementChild.textContent = tool === 0 ? "➤" : "●";
-    line.firstElementChild.setAttribute("aria-label", (tool === 0 ? "Переместить по " : "Масштабировать: ручка ") + "XYZ"[axis]);
+    line.firstElementChild.setAttribute("aria-label", (tool === 0 ? "Переместить по " : "Масштабировать: ручка ") + (handle.sign > 0 ? "+" : "−") + "XYZ"[handle.axis]);
   });
 }
 
@@ -954,7 +980,7 @@ function updateGizmo() {
     if (event.button !== 0 || !selected || look || !handles[axis]) return;
     event.preventDefault();
     button.setPointerCapture(event.pointerId);
-    drag = { ...handles[axis], axis, object: selected, position: [...selected.position],
+    drag = { ...handles[axis], object: selected, position: [...selected.position],
       extent: selected.position.map((_, index) => halfExtent(selected, index)), tool, x: event.clientX, y: event.clientY, id: event.pointerId };
   });
   button.addEventListener("lostpointercapture", () => { drag = null; });
@@ -983,14 +1009,23 @@ canvas.addEventListener("click", (event) => {
   if (!renderer || look) return;
   canvas.focus({ preventScroll: true });
   const bounds = canvas.getBoundingClientRect();
-  const hit = renderer.pick((event.clientX - bounds.left) / bounds.width,
-    (event.clientY - bounds.top) / bounds.height);
-  if (typeof hit !== "number") { selectObject(hit); return; }
-  selected = undefined;
-  selectedWall = hit;
-  objectList.querySelector('[aria-pressed="true"]')?.setAttribute("aria-pressed", "false");
-  setStatus(byId("wall-status"), WALL_NAMES[hit]);
-  showProperties();
+  const x = (event.clientX - bounds.left) / bounds.width;
+  const y = (event.clientY - bounds.top) / bounds.height;
+  const hit = renderer.pick(x, y);
+  if (hit?.axis !== undefined) {
+    const { right, up, forward } = cameraAxes();
+    const yaw = (2 * x - 1) * Math.PI;
+    const pitch = (0.5 - y) * Math.PI;
+    const direction = panorama
+      ? [Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), Math.cos(yaw) * Math.cos(pitch)]
+      : [(2 * x - 1) * 0.625 * bounds.width / bounds.height, (1 - 2 * y) * 0.625, 1];
+    const ray = forward.map((value, axis) => value * direction[2] + right[axis] * direction[0] + up[axis] * direction[1]);
+    const distance = (hit.position[hit.axis] - camera.position[hit.axis]) / ray[hit.axis];
+    if (Number.isFinite(distance) && distance >= 0) {
+      hit.position = camera.position.map((value, axis) => axis === hit.axis ? hit.position[axis] : value + ray[axis] * distance);
+    }
+  }
+  selectObject(hit);
 });
 
 function stopLook() {
@@ -1020,16 +1055,18 @@ window.addEventListener("mousemove", (event) => {
 window.addEventListener("pointermove", (event) => {
   if (drag?.id === event.pointerId && drag.object === selected) {
     const offset = ((event.clientX - drag.x) * drag.dx + (event.clientY - drag.y) * drag.dy) * drag.units;
-    if (drag.tool === 0) selected.position[drag.axis] = drag.position[drag.axis] + offset;
+    if (selected.axis !== undefined) moveWall(selected, drag.position[drag.axis] + drag.sign * offset);
+    else if (drag.tool === 0) selected.position[drag.axis] = drag.position[drag.axis] + drag.sign * offset;
     else {
       const axis = drag.axis;
-      const fixed = drag.position[axis] - drag.extent[axis];
-      const extent = clamp(drag.extent[axis] + offset / 2, 0.2, (ROOM_MAX[axis] - fixed) / 2);
+      const fixed = drag.position[axis] - drag.sign * drag.extent[axis];
+      const limit = (drag.sign > 0 ? ROOM_MAX[axis] - fixed : fixed - ROOM_MIN[axis]) / 2;
+      const extent = clamp(drag.extent[axis] + offset / 2, 0.2, limit);
       selected.extent = [...drag.extent];
       selected.extent[axis] = extent;
-      selected.position[axis] = fixed + extent;
+      selected.position[axis] = fixed + drag.sign * extent;
     }
-    constrainPosition(selected);
+    if (selected.axis === undefined) constrainPosition(selected);
     sceneDirty = true;
     showProperties();
   }
@@ -1110,7 +1147,7 @@ function makeRenderer() {
     "uCamera", "uCameraBasis", "uResolution", "uPanorama", "uObjectCount", "uGeometry[0]", "uExtent[0]",
     "uMaterial[0]", "uOptics[0]", "uLightCount", "uLights[0]",
   ]);
-  const display = createProgram(displaySource, ["uImage", "uSurface", "uSelection"]);
+  const display = createProgram(displaySource, ["uImage", "uSurface", "uSelection", "uWallSelection"]);
   gl.deleteShader(vertex);
   gl.bindVertexArray(gl.createVertexArray());
   gl.disable(gl.DITHER); // Preserve the exact byte used for object picking.
@@ -1162,13 +1199,15 @@ function makeRenderer() {
   }
 
   function uploadScene() {
-    const geometry = new Float32Array(4 * MAX_OBJECTS);
-    const extents = new Float32Array(3 * MAX_OBJECTS);
-    const materials = new Float32Array(4 * MAX_OBJECTS);
-    const optics = new Float32Array(3 * MAX_OBJECTS);
-    const lights = new Int32Array(MAX_OBJECTS);
+    const sceneObjects = [...objects, ...walls.map(wallSlab)];
+    const capacity = MAX_OBJECTS + walls.length;
+    const geometry = new Float32Array(4 * capacity);
+    const extents = new Float32Array(3 * capacity);
+    const materials = new Float32Array(4 * capacity);
+    const optics = new Float32Array(3 * capacity);
+    const lights = new Int32Array(capacity);
     let lightCount = 0;
-    for (const [index, object] of objects.entries()) {
+    for (const [index, object] of sceneObjects.entries()) {
       const color = rgbFromHex(object.color).map(linearFromSrgb);
       geometry.set([...object.position, object.size], 4 * index);
       extents.set(object.position.map((_, axis) => halfExtent(object, axis)), 3 * index);
@@ -1178,7 +1217,7 @@ function makeRenderer() {
     }
 
     const u = path.uniforms;
-    gl.uniform1i(u.uObjectCount, objects.length);
+    gl.uniform1i(u.uObjectCount, sceneObjects.length);
     gl.uniform4fv(u["uGeometry[0]"], geometry);
     gl.uniform3fv(u["uExtent[0]"], extents);
     gl.uniform4fv(u["uMaterial[0]"], materials);
@@ -1192,7 +1231,7 @@ function makeRenderer() {
     gl.useProgram(path.program);
     if (sceneDirty) {
       uploadScene();
-      drawnObjects = objects.slice();
+      drawnObjects = [...objects, ...walls];
       sceneDirty = false;
     }
     gl.uniform3fv(u.uCamera, camera.position);
@@ -1207,7 +1246,8 @@ function makeRenderer() {
     gl.useProgram(display.program);
     gl.uniform1i(display.uniforms.uImage, 0);
     gl.uniform1i(display.uniforms.uSurface, 1);
-    gl.uniform1f(display.uniforms.uSelection, selected ? (objects.indexOf(selected) + 2) / 255 : selectedWall === null ? -1 : (MAX_OBJECTS + 2 + selectedWall) / 255);
+    gl.uniform1f(display.uniforms.uSelection, selected ? (drawnObjects.indexOf(selected) + 2) / 255 : -1);
+    gl.uniform1i(display.uniforms.uWallSelection, Number(selected?.axis !== undefined));
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, surfaceTexture);
     gl.activeTexture(gl.TEXTURE0);
@@ -1225,7 +1265,7 @@ function makeRenderer() {
     gl.readPixels(column, row, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pickBytes);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
     const id = pickBytes[3] - 2;
-    return id >= MAX_OBJECTS ? id - MAX_OBJECTS : drawnObjects[id] ?? null;
+    return drawnObjects[id] ?? null;
   }
 
   return { resize, draw, pick };
