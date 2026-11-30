@@ -29,8 +29,14 @@ func (a vector) unit() vector {
 type renderObject struct {
 	Position, Extent, Color vector
 	Shape                   int // 0: ellipsoid, 1: box, 2: square, 3: round
-	Partner                 int
+	Partner, Pick           int
+	Clip                    [2]float64
 	Reflection, Glass, Glow float64
+}
+
+func (o *renderObject) visibleHit(distance float64, origin, direction vector) bool {
+	return distance > rayBias && (o.Clip[1] == 0 ||
+		o.Clip[1]*(origin[2]+direction[2]*distance-o.Clip[0]) >= -rayBias)
 }
 
 type renderScene struct {
@@ -100,7 +106,7 @@ func (s *renderScene) intersect(origin, direction vector, limit float64) rayHit 
 				continue
 			}
 			t, normal[nearAxis] = near, -math.Copysign(1, direction[nearAxis])
-			if t <= rayBias {
+			if !o.visibleHit(t, origin, direction) {
 				normal = vector{}
 				t, normal[farAxis] = far, math.Copysign(1, direction[farAxis])
 			}
@@ -117,7 +123,7 @@ func (s *renderScene) intersect(origin, direction vector, limit float64) rayHit 
 			}
 			root := math.Sqrt(disc)
 			t = (-b - root) / a
-			if t <= rayBias {
+			if !o.visibleHit(t, origin, direction) {
 				t = (-b + root) / a
 			}
 			if t <= rayBias || t >= hit.t {
@@ -129,7 +135,7 @@ func (s *renderScene) intersect(origin, direction vector, limit float64) rayHit 
 			}
 			normal = normal.unit()
 		}
-		if t > rayBias && t < hit.t {
+		if t < hit.t && o.visibleHit(t, origin, direction) {
 			hit = rayHit{t, i, normal}
 		}
 	}
@@ -281,15 +287,22 @@ func renderFrame(s *renderScene) []byte {
 					}
 					hit := s.intersect(s.Position, direction, 100)
 					color := s.trace(s.Position, direction, hit, 3)
+					pick := 0
+					if hit.index >= 0 {
+						pick = s.Objects[hit.index].Pick
+						if pick == 0 {
+							pick = hit.index + 1
+						}
+					}
 					pixel := y*s.Width + x
 					for channel, value := range color {
-						if hit.index == s.Selected && hit.index >= 0 {
+						if pick > 0 && pick == s.Selected+1 {
 							value = .88*value + .035
 						}
 						frame[pixel*4+channel] = uint8(255 * math.Sqrt(value/(1+value)))
 					}
 					frame[pixel*4+3] = 255
-					frame[pixels*4+pixel] = uint8(hit.index + 1)
+					frame[pixels*4+pixel] = uint8(pick)
 				}
 			}
 		}(worker*s.Height/workers, (worker+1)*s.Height/workers)
@@ -299,11 +312,11 @@ func renderFrame(s *renderScene) []byte {
 }
 
 func (s *renderScene) valid() bool {
-	if s.Width < 1 || s.Width > 2560 || s.Height < 1 || s.Height > 1440 || len(s.Objects) > 36 {
+	if s.Width < 1 || s.Width > 2560 || s.Height < 1 || s.Height > 1440 || len(s.Objects) > 60 {
 		return false
 	}
 	for _, o := range s.Objects {
-		if o.Shape < 0 || o.Shape > 3 || min(o.Extent[0], o.Extent[1], o.Extent[2]) < .005 ||
+		if o.Pick < 0 || o.Pick > 60 || (o.Clip[1] != 0 && math.Abs(o.Clip[1]) != 1) || o.Shape < 0 || o.Shape > 3 || min(o.Extent[0], o.Extent[1], o.Extent[2]) < .005 ||
 			o.Reflection < 0 || o.Reflection > 1 || o.Glass < 0 || o.Glass > 1 || o.Glow < 0 || o.Glow > 1 ||
 			min(o.Color[0], o.Color[1], o.Color[2]) < 0 || max(o.Color[0], o.Color[1], o.Color[2]) > 1 {
 			return false

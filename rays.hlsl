@@ -3,6 +3,7 @@ struct Object {
     float4 extent;
     float4 color;
     float4 optics;
+    float4 transfer;
 };
 cbuffer Scene : register(b0) {
     uint4 frame; // width, height, object count, selected ID + 1
@@ -10,7 +11,7 @@ cbuffer Scene : register(b0) {
     float4 right; // w: panoramic projection
     float4 up;
     float4 forward;
-    Object objects[36];
+    Object objects[60];
 };
 RWBuffer<uint> pixels : register(u0);
 static const float epsilon = 0.002;
@@ -20,6 +21,11 @@ struct Hit {
     int id;
     float3 normal;
 };
+
+bool visibleHit(Object object, float distance, float3 origin, float3 direction) {
+    return distance > epsilon && (object.transfer.y == 0
+        || object.transfer.y * (origin.z + direction.z * distance - object.transfer.x) >= -epsilon);
+}
 
 Hit intersectScene(float3 origin, float3 direction, float limit) {
     Hit hit;
@@ -46,7 +52,7 @@ Hit intersectScene(float3 origin, float3 direction, float limit) {
             float near = max(low.x, max(low.y, low.z));
             float far = min(high.x, min(high.y, high.z));
             if (near > far) continue;
-            distance = near > epsilon ? near : far;
+            distance = visibleHit(object, near, origin, direction) ? near : far;
             if (distance <= epsilon || distance >= hit.distance) continue;
             float3 f = (q + direction * distance) / e;
             float3 d = abs(f);
@@ -61,11 +67,11 @@ Hit intersectScene(float3 origin, float3 direction, float limit) {
             if (discriminant < 0) continue;
             float root = sqrt(discriminant);
             distance = (-b - root) / a;
-            if (distance <= epsilon) distance = (-b + root) / a;
+            if (!visibleHit(object, distance, origin, direction)) distance = (-b + root) / a;
             if (distance <= epsilon || distance >= hit.distance) continue;
             normal = normalize((q + d * distance) / e);
         }
-        if (distance > epsilon && distance < hit.distance) {
+        if (distance < hit.distance && visibleHit(object, distance, origin, direction)) {
             hit.distance = distance;
             hit.id = (int)i;
             hit.normal = normal;
@@ -201,7 +207,8 @@ void main(uint3 thread : SV_DispatchThreadID) {
     }
     Hit hit = intersectScene(eye.xyz, direction, 100);
     float3 color = trace(eye.xyz, direction, hit);
-    uint id = (uint)(hit.id + 1);
+    uint id = hit.id < 0 ? 0 : (uint)objects[hit.id].transfer.z;
+    if (id == 0 && hit.id >= 0) id = (uint)(hit.id + 1);
     if (id > 0 && id == frame.w) color = .88 * color + .035;
     uint3 rgb = (uint3)(255 * sqrt(saturate(color / (1 + color))));
     pixels[thread.y * frame.x + thread.x] = rgb.r | (rgb.g << 8) | (rgb.b << 16) | (id << 24);

@@ -251,7 +251,7 @@ const pathSource = `#version 300 es
 precision highp float;
 precision highp int;
 
-const int MAX_OBJECTS = 30;
+const int MAX_OBJECTS = 54;
 const int MAX_DEPTH = 6;
 const int MAX_RAYS = 20;
 const float PI = 3.14159265359;
@@ -263,6 +263,8 @@ uniform int uPanorama;
 uniform int uObjectCount;
 uniform vec4 uGeometry[MAX_OBJECTS];
 uniform vec3 uExtent[MAX_OBJECTS];
+uniform vec2 uClip[MAX_OBJECTS];
+uniform int uPick[MAX_OBJECTS];
 uniform vec4 uMaterial[MAX_OBJECTS];
 uniform vec3 uOptics[MAX_OBJECTS]; // Shape (0 = sphere, 1 = box), emission, transmission.
 uniform int uLightCount;
@@ -354,8 +356,12 @@ Hit intersectScene(vec3 origin, vec3 direction, float limit) {
       float root = sqrt(discriminant);
       distances = vec2(-projection - root, -projection + root) / a;
     }
-    float distance = distances.x > EPSILON ? distances.x : distances.y;
-    if (distance <= EPSILON || distance >= hit.distance) continue;
+    vec2 clip = uClip[id];
+    float distance = distances.x;
+    if (distance <= EPSILON || clip.y * (origin.z + direction.z * distance - clip.x) < -EPSILON)
+      distance = distances.y;
+    if (distance <= EPSILON || distance >= hit.distance
+      || clip.y * (origin.z + direction.z * distance - clip.x) < -EPSILON) continue;
     vec3 localPoint = localOrigin + direction * distance;
     vec3 normal = box ? boxNormal(localPoint, extent) : normalize(localPoint / (extent * extent));
     hit = Hit(distance, normal, id);
@@ -510,7 +516,7 @@ vec3 trace(vec3 origin, vec3 direction, out Hit firstHit) {
   firstHit = intersectScene(origin, direction, 100.0);
   float front = firstHit.distance;
   int entry = portalHit(origin, direction, front);
-  if (entry >= 0) firstHit = Hit(front, vec3(0.0), 32 + entry);
+  if (entry >= 0) firstHit = Hit(front, vec3(0.0), 64 + entry);
   if (firstHit.id == -2) return vec3(0.0);
 
   vec3 radiance = vec3(0.0);
@@ -591,7 +597,7 @@ void main() {
   vec2 uv = gl_FragCoord.xy * 2.0 / uResolution - 1.0;
   Hit firstHit;
   vec3 color = trace(uCamera, cameraRay(uv), firstHit);
-  surface = vec4(0.0, 0.0, 0.0, float(firstHit.id + 2) / 255.0);
+  surface = vec4(0.0, 0.0, 0.0, float((firstHit.id >= 0 && firstHit.id < 64 ? uPick[firstHit.id] : firstHit.id) + 2) / 255.0);
   pixel = vec4(color, 1.0);
 }`;
 
@@ -871,16 +877,11 @@ function changeTransform(input, axis) {
       scheduleFrame();
       return;
     }
-    if (axis === undefined) {
-      selected.size = clamp(rounded(value), 0.2, 2.45);
-      selected.extent = null;
-    }
-    else {
-      const target = [...selected.position];
-      target[axis] = rounded(value);
-      selected.position = moveThroughPortal(selected.position, target, selected);
-    }
-    constrainPosition(selected);
+    const target = [...selected.position];
+    const extent = [0, 1, 2].map(i => halfExtent(selected, i));
+    if (axis === undefined) extent.fill(clamp(rounded(value), 0.2, 2.45));
+    else target[axis] = rounded(value);
+    transformObject(selected, target, extent);
     sceneDirty = true;
     scheduleFrame();
   }
@@ -970,6 +971,79 @@ byId("add-portals").addEventListener("click", () => {
   sceneDirty = true;
 });
 
+function objectPieces(object) {
+  const { gate, exit, sign } = object.transit || {};
+  if (!gate || !portals.includes(gate) || !portals.includes(exit)) return [{ ...object, reference: object }];
+  return [
+    { ...object, reference: object, clip: [gate.position[2], -sign] },
+    { ...object, reference: object, clip: [exit.position[2], sign],
+      position: object.position.map((v, i) => v + exit.position[i] - gate.position[i]) },
+  ];
+}
+function renderGeometry() {
+  return [...objects.flatMap(objectPieces), ...walls.map(w => ({ ...wallSlab(w), reference: w }))];
+}
+function transformObject(object, target, extent) {
+  if (object.portal) {
+    object.position = target;
+    constrainPosition(object);
+    return false;
+  }
+  const start = object.position;
+  const old = [0, 1, 2].map(i => halfExtent(object, i));
+  target = target.map((v, i) => clamp(v, ROOM_MIN[i] + extent[i], ROOM_MAX[i] - extent[i]));
+  let transit = object.transit;
+  let contact = 0;
+  if (!transit) {
+    let earliest = Infinity;
+    portals.forEach((gate, index) => {
+      const sign = start[2] >= gate.position[2] ? -1 : 1;
+      const before = sign * (start[2] - gate.position[2]) + old[2];
+      const after = sign * (target[2] - gate.position[2]) + extent[2];
+      if (after <= Math.max(0, before)) return;
+      const time = Math.max(0, -before / (after - before));
+      const relative = [0, 1].map(i => Math.abs(start[i] + time * (target[i] - start[i]) - gate.position[i]));
+      const clearance = relative.map((v, i) => Math.max(0, v - old[i] - time * (extent[i] - old[i])));
+      const overlap = gate.shape === "round" ? Math.hypot(...clearance) : Math.max(...clearance);
+      if (overlap > gate.size || time >= earliest) return;
+      earliest = contact = time;
+      transit = { gate, exit: portals[index ^ 1], sign };
+    });
+  }
+  if (transit) {
+    const { gate, exit, sign } = transit;
+    const front = sign * (target[2] - gate.position[2]);
+    if (front + extent[2] <= 1e-7) transit = null;
+    else {
+      const x = Math.abs(target[0] - gate.position[0]), y = Math.abs(target[1] - gate.position[1]);
+      const corner = Math.hypot(x + extent[0], y + extent[1]);
+      const footprint = gate.shape !== "round" ? Math.max(x + extent[0], y + extent[1])
+        : object.type === "box" ? corner : Math.min(corner, Math.hypot(x, y) + Math.max(extent[0], extent[1]));
+      const destination = target.map((v, i) => v + exit.position[i] - gate.position[i]);
+      const fitsRoom = destination.every((v, i) => {
+        const low = i === 2 && sign > 0 ? Math.max(v - extent[i], exit.position[2]) : v - extent[i];
+        const high = i === 2 && sign < 0 ? Math.min(v + extent[i], exit.position[2]) : v + extent[i];
+        return low >= ROOM_MIN[i] - 1e-6 && high <= ROOM_MAX[i] + 1e-6;
+      });
+      if (footprint > gate.size || !fitsRoom) {
+        object.position = start.map((v, i) => v + contact * (target[i] - v));
+        object.extent = old.map((v, i) => v + contact * (extent[i] - v));
+        return false;
+      }
+      if (front >= extent[2]) {
+        object.position = destination;
+        object.extent = extent;
+        object.transit = null;
+        return true;
+      }
+    }
+  }
+  object.position = target;
+  object.extent = extent;
+  object.transit = transit;
+  return false;
+}
+
 function moveThroughPortal(start, finish, object) {
   const dz = finish[2] - start[2];
   if (!dz || object?.portal) return finish;
@@ -1028,7 +1102,10 @@ byId("remove-object").addEventListener("click", () => {
   const index = objects.indexOf(selected);
   if (selected?.portal) {
     const portalIndex = portals.indexOf(selected);
-    portals.splice(portalIndex - portalIndex % 2, 2);
+    const removed = portals.splice(portalIndex - portalIndex % 2, 2);
+    for (const object of objects) {
+      if (removed.includes(object.transit?.gate)) object.transit = null;
+    }
     selected = objects[0];
   } else {
     if (index < 0) return;
@@ -1214,20 +1291,19 @@ window.addEventListener("pointermove", (event) => {
     else if (drag.tool === 0) {
       const target = [...drag.position];
       target[drag.axis] += drag.sign * offset;
-      const moved = moveThroughPortal(selected.position, target, selected);
-      if (moved.some((value, axis) => axis !== drag.axis && value !== selected.position[axis])) drag = null;
-      selected.position = moved;
+      if (transformObject(selected, target, drag.extent)) drag = null;
     }
     else {
       const axis = drag.axis;
       const fixed = drag.position[axis] - drag.sign * drag.extent[axis];
       const limit = (drag.sign > 0 ? ROOM_MAX[axis] - fixed : fixed - ROOM_MIN[axis]) / 2;
       const extent = clamp(drag.extent[axis] + offset / 2, 0.2, limit);
-      selected.extent = [...drag.extent];
-      selected.extent[axis] = extent;
-      selected.position[axis] = fixed + drag.sign * extent;
+      const size = [...drag.extent];
+      const target = [...drag.position];
+      size[axis] = extent;
+      target[axis] = fixed + drag.sign * extent;
+      if (transformObject(selected, target, size)) drag = null;
     }
-    if (selected.axis === undefined) constrainPosition(selected);
     sceneDirty = true;
     showProperties();
     scheduleFrame();
@@ -1322,18 +1398,20 @@ function makeNativeRenderer() {
     const h = gpuMode ? 1440 : Math.max(1, Math.floor(height * scale));
     const pixels = w * h;
     const references = [...objects, ...walls, ...portals];
+    const geometryEntries = [...renderGeometry(), ...portals.map(reference => ({ ...reference, reference }))];
+    const portalStart = geometryEntries.length - portals.length;
     const { right, up, forward } = cameraAxes();
     const request = {
       width: w, height: h, position: camera.position, right, up, forward, panorama,
       selected: references.indexOf(selected),
-      objects: references.map((object, index) => {
-        const geometry = walls.includes(object) ? wallSlab(object) : object;
+      objects: geometryEntries.map((geometry, index) => {
+        const object = geometry.reference;
         return {
           position: geometry.position, extent: [0, 1, 2].map(i => halfExtent(geometry, i)),
           color: rgbFromHex(object.color).map(linearFromSrgb),
           shape: object.portal ? (object.shape === "round" ? 3 : 2) : Number(object.type === "box"),
-          partner: index < objects.length + walls.length ? -1
-            : objects.length + walls.length + (portals.indexOf(object) ^ 1),
+          partner: index < portalStart ? -1 : portalStart + (portals.indexOf(object) ^ 1),
+          pick: references.indexOf(object) + 1, clip: geometry.clip ?? [0, 0],
           reflection: (object.reflection || 0) / 100,
           glow: (object.emission || 0) / 100,
           glass: (object.transparency || 0) / 100,
@@ -1429,6 +1507,7 @@ function makeSoftwareRenderer() {
     for (const [i, object] of entries.entries()) {
       const delta = add(origin, object.position, -1);
       let t, localNormal;
+      const visible = distance => distance > .001 && (!object.clip || object.clip[1] * (origin[2] + direction[2] * distance - object.clip[0]) >= -.001);
       if (object.portal) {
         if (Math.abs(direction[2]) < .00001) continue;
         t = -delta[2] / direction[2];
@@ -1449,10 +1528,11 @@ function makeSoftwareRenderer() {
           if (hi < far) { far = hi; farAxis = axis; }
         }
         if (near > far) continue;
-        t = near > .001 ? near : far;
-        const axis = near > .001 ? nearAxis : farAxis;
+        const first = visible(near);
+        t = first ? near : far;
+        const axis = first ? nearAxis : farAxis;
         localNormal = [0, 0, 0];
-        localNormal[axis] = Math.sign(direction[axis]) * (near > .001 ? -1 : 1);
+        localNormal[axis] = Math.sign(direction[axis]) * (first ? -1 : 1);
       } else {
         const q = delta.map((value, axis) => value / object.extent[axis]);
         const d = direction.map((value, axis) => value / object.extent[axis]);
@@ -1461,10 +1541,10 @@ function makeSoftwareRenderer() {
         if (disc < 0) continue;
         const root = Math.sqrt(disc);
         const near = (-b - root) / a;
-        t = near > .001 ? near : (-b + root) / a;
+        t = visible(near) ? near : (-b + root) / a;
         localNormal = unit(add(q, d, t).map((value, axis) => value / object.extent[axis]));
       }
-      if (t > .001 && t < limit) {
+      if (visible(t) && t < limit) {
         limit = t;
         hit = { object, i, t, normal: localNormal };
       }
@@ -1541,9 +1621,9 @@ function makeSoftwareRenderer() {
   }
 
   function draw() {
-    const references = [...objects, ...walls, ...portals];
-    entries = references.map(object => {
-      const geometry = walls.includes(object) ? wallSlab(object) : object;
+    const geometryEntries = [...renderGeometry(), ...portals.map(reference => ({ ...reference, reference }))];
+    entries = geometryEntries.map(geometry => {
+      const object = geometry.reference;
       return { ...geometry, reference: object, portalIndex: portals.indexOf(object),
         rgb: rgbFromHex(object.color).map(linearFromSrgb),
         extent: [0, 1, 2].map(axis => halfExtent(geometry, axis)) };
@@ -1604,7 +1684,7 @@ function makeRenderer() {
   }
 
   const path = createProgram(pathSource, [
-    "uCamera", "uCameraBasis", "uResolution", "uPanorama", "uObjectCount", "uGeometry[0]", "uExtent[0]",
+    "uCamera", "uCameraBasis", "uResolution", "uPanorama", "uObjectCount", "uGeometry[0]", "uExtent[0]", "uClip[0]", "uPick[0]",
     "uMaterial[0]", "uOptics[0]", "uLightCount", "uLights[0]", "uPortalCount", "uPortals[0]", "uRoundPortals[0]",
   ]);
   const display = createProgram(displaySource, ["uImage", "uSurface", "uSelection", "uWallSelection"]);
@@ -1670,8 +1750,11 @@ function makeRenderer() {
   }
 
   function uploadScene() {
-    const sceneObjects = [...objects, ...walls.map(wallSlab)];
-    const capacity = MAX_OBJECTS + walls.length;
+    const sceneObjects = renderGeometry();
+    const capacity = MAX_OBJECTS * 2 + walls.length;
+    const clips = new Float32Array(2 * capacity);
+    const picks = new Int32Array(capacity);
+    drawnObjects = [...objects, ...walls];
     const geometry = new Float32Array(4 * capacity);
     const extents = new Float32Array(3 * capacity);
     const materials = new Float32Array(4 * capacity);
@@ -1681,6 +1764,8 @@ function makeRenderer() {
     for (const [index, object] of sceneObjects.entries()) {
       const color = rgbFromHex(object.color).map(linearFromSrgb);
       geometry.set([...object.position, object.size], 4 * index);
+      clips.set(object.clip ?? [0, 0], 2 * index);
+      picks[index] = drawnObjects.indexOf(object.reference);
       extents.set(object.position.map((_, axis) => halfExtent(object, axis)), 3 * index);
       materials.set([...color, object.reflection / 100], 4 * index);
       optics.set([object.type === "box" ? 1 : 0, object.emission * 0.13, object.transparency / 100], 3 * index);
@@ -1700,6 +1785,8 @@ function makeRenderer() {
     gl.uniform1iv(u["uRoundPortals[0]"], round);
     gl.uniform4fv(u["uGeometry[0]"], geometry);
     gl.uniform3fv(u["uExtent[0]"], extents);
+    gl.uniform2fv(u["uClip[0]"], clips);
+    gl.uniform1iv(u["uPick[0]"], picks);
     gl.uniform4fv(u["uMaterial[0]"], materials);
     gl.uniform3fv(u["uOptics[0]"], optics);
     gl.uniform1i(u.uLightCount, lightCount);
@@ -1711,7 +1798,6 @@ function makeRenderer() {
     gl.useProgram(path.program);
     if (sceneDirty) {
       uploadScene();
-      drawnObjects = [...objects, ...walls];
       sceneDirty = false;
     }
     gl.uniform3fv(u.uCamera, camera.position);
@@ -1726,7 +1812,7 @@ function makeRenderer() {
     gl.useProgram(display.program);
     gl.uniform1i(display.uniforms.uImage, 0);
     gl.uniform1i(display.uniforms.uSurface, 1);
-    gl.uniform1f(display.uniforms.uSelection, selected ? ((selected.portal ? 32 + portals.indexOf(selected) : drawnObjects.indexOf(selected)) + 2) / 255 : -1);
+    gl.uniform1f(display.uniforms.uSelection, selected ? ((selected.portal ? 64 + portals.indexOf(selected) : drawnObjects.indexOf(selected)) + 2) / 255 : -1);
     gl.uniform1i(display.uniforms.uWallSelection, Number(selected?.axis !== undefined));
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, surfaceTexture);
@@ -1747,7 +1833,7 @@ function makeRenderer() {
     gl.readPixels(column, row, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pickBytes);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
     const id = pickBytes[3] - 2;
-    return (id >= 32 ? portals[id - 32] : drawnObjects[id]) ?? null;
+    return (id >= 64 ? portals[id - 64] : drawnObjects[id]) ?? null;
   }
 
   return { resize, draw, pick, ready };
