@@ -192,6 +192,7 @@ input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid
           <select id="object-type"><option value="sphere">Сфера</option><option value="box">Куб</option></select>
           <button type="button" class="button primary" id="add-object"><span aria-hidden="true">+</span> Добавить</button>
         </div>
+        <div class="creation"><select id="portal-shape" aria-label="Форма портала"><option value="square">Квадратный</option><option value="round">Круглый</option></select><button class="button secondary" id="add-portals" type="button">Пара порталов</button></div>
         <p id="editor-status" class="editor-status" role="status" hidden></p>
       </section>
 
@@ -260,6 +261,30 @@ uniform vec4 uMaterial[MAX_OBJECTS];
 uniform vec3 uOptics[MAX_OBJECTS]; // Shape (0 = sphere, 1 = box), emission, transmission.
 uniform int uLightCount;
 uniform int uLights[MAX_OBJECTS];
+uniform int uPortalCount;
+uniform vec4 uPortals[6];
+uniform int uRoundPortals[6];
+
+int portalHit(vec3 origin, vec3 direction, inout float limit) {
+  if (abs(direction.z) < 0.00001) return -1;
+  int nearest = -1;
+  for (int i = 0; i < uPortalCount; ++i) {
+    vec4 gate = uPortals[i];
+    float distance = (gate.z - origin.z) / direction.z;
+    if (distance <= EPSILON || distance >= limit) continue;
+    vec2 p = (origin.xy + direction.xy * distance - gate.xy) / gate.w;
+    float edge = uRoundPortals[i] == 1 ? length(p) : max(abs(p.x), abs(p.y));
+    if (edge > 1.0) continue;
+    nearest = i;
+    limit = distance;
+  }
+  return nearest;
+}
+
+vec3 portalShift(int entrance) {
+  return uPortals[entrance ^ 1].xyz - uPortals[entrance].xyz;
+}
+
 layout(location = 0) out vec4 pixel;
 layout(location = 1) out vec4 surface;
 
@@ -375,8 +400,9 @@ vec3 tangentTo(vec3 normal) {
   return normalize(cross(axis, normal));
 }
 
-vec3 emitterSample(vec3 origin, vec3 normal, vec3 point, vec3 lightNormal, float area) {
-  vec3 delta = point - origin;
+vec3 emitterSample(vec3 origin, vec3 normal, vec3 point, vec3 lightNormal, float area, int gate) {
+  vec3 shift = gate < 0 ? vec3(0.0) : portalShift(gate);
+  vec3 delta = point - shift - origin;
   float distanceSquared = dot(delta, delta);
   if (distanceSquared < EPSILON) return vec3(0.0);
   vec3 direction = delta * inversesqrt(distanceSquared);
@@ -384,13 +410,23 @@ vec3 emitterSample(vec3 origin, vec3 normal, vec3 point, vec3 lightNormal, float
   float lightCosine = dot(lightNormal, -direction);
   if (cosine <= 0.0 || lightCosine <= 0.0) return vec3(0.0);
   float factor = cosine * lightCosine * area / (PI * distanceSquared);
-  return lightVisibility(origin, direction, sqrt(distanceSquared)) * factor;
+  float distance = sqrt(distanceSquared);
+  float toGate = distance;
+  int nearest = portalHit(origin, direction, toGate);
+  if (nearest != gate) return vec3(0.0);
+  if (gate < 0) return lightVisibility(origin, direction, distance) * factor;
+  vec3 exit = origin + direction * (toGate + 2.0 * EPSILON) + shift;
+  float remaining = distance - toGate - 2.0 * EPSILON;
+  float nextGate = remaining;
+  if (portalHit(exit, direction, nextGate) >= 0) return vec3(0.0);
+  return lightVisibility(origin, direction, toGate)
+       * lightVisibility(exit, direction, remaining) * factor;
 }
 
-vec3 directLightFrom(int id, vec3 origin, vec3 normal, int sampleCount) {
+vec3 directLightFrom(int id, vec3 origin, vec3 normal, int sampleCount, int gate) {
   vec4 geometry = uGeometry[id];
   vec3 extent = uExtent[id];
-  vec3 towardOrigin = origin - geometry.xyz;
+  vec3 towardOrigin = origin - geometry.xyz + (gate < 0 ? vec3(0.0) : portalShift(gate));
   vec3 light = vec3(0.0);
   if (uOptics[id].x < 0.5) {
     vec3 scaledOrigin = towardOrigin / extent;
@@ -407,7 +443,7 @@ vec3 directLightFrom(int id, vec3 origin, vec3 normal, int sampleCount) {
       vec3 scaledNormal = lightNormal / extent;
       float jacobian = extent.x * extent.y * extent.z * length(scaledNormal);
       light += emitterSample(origin, normal, geometry.xyz + extent * lightNormal,
-                             normalize(scaledNormal), area * jacobian);
+                             normalize(scaledNormal), area * jacobian, gate);
     }
   } else {
     for (int axis = 0; axis < 3; ++axis) {
@@ -420,7 +456,7 @@ vec3 directLightFrom(int id, vec3 origin, vec3 normal, int sampleCount) {
         vec3 point = lightNormal;
         point[(axis + 1) % 3] = offset;
         point[(axis + 2) % 3] = offset;
-        light += emitterSample(origin, normal, geometry.xyz + extent * point, lightNormal, area);
+        light += emitterSample(origin, normal, geometry.xyz + extent * point, lightNormal, area, gate);
       }
     }
   }
@@ -432,7 +468,11 @@ vec3 directLight(vec3 point, vec3 normal, int surfaceId, int sampleCount) {
   vec3 origin = point + normal * (2.0 * EPSILON);
   for (int index = 0; index < uLightCount; ++index) {
     int id = uLights[index];
-    if (id != surfaceId) result += directLightFrom(id, origin, normal, sampleCount);
+    if (id == surfaceId) continue;
+    result += directLightFrom(id, origin, normal, sampleCount, -1);
+    for (int gate = 0; gate < uPortalCount; ++gate) {
+      result += directLightFrom(id, origin, normal, sampleCount, gate);
+    }
   }
   return result;
 }
@@ -462,7 +502,10 @@ float rayStrength(Ray ray) {
 
 vec3 trace(vec3 origin, vec3 direction, out Hit firstHit) {
   firstHit = intersectScene(origin, direction, 100.0);
-  if (firstHit.id == -2 || uLightCount == 0) return vec3(0.0);
+  float front = firstHit.distance;
+  int entry = portalHit(origin, direction, front);
+  if (entry >= 0) firstHit = Hit(front, vec3(0.0), 32 + entry);
+  if (firstHit.id == -2) return vec3(0.0);
 
   vec3 radiance = vec3(0.0);
   Ray pending[MAX_DEPTH];
@@ -471,9 +514,23 @@ vec3 trace(vec3 origin, vec3 direction, out Hit firstHit) {
 
   for (int traced = 0; traced < MAX_RAYS && count > 0; ++traced) {
     Ray ray = pending[--count];
-    Hit hit = firstHit;
-    if (ray.depth > 0) hit = intersectScene(ray.origin, ray.direction, 100.0);
-    if (hit.id == -2) continue;
+    Hit hit = intersectScene(ray.origin, ray.direction, 100.0);
+    bool ended = false;
+    for (int hop = 0; hop <= 6; ++hop) {
+      float distance = hit.distance;
+      int gate = portalHit(ray.origin, ray.direction, distance);
+      if (gate < 0) break;
+      vec2 aperture = (ray.origin.xy + ray.direction.xy * distance - uPortals[gate].xy) / uPortals[gate].w;
+      float edge = uRoundPortals[gate] == 1 ? length(aperture) : max(abs(aperture.x), abs(aperture.y));
+      if (edge > 0.965 || hop == 6) {
+        radiance += ray.weight * (gate % 2 == 0 ? vec3(0.10, 0.65, 1.0) : vec3(0.80, 0.27, 1.0));
+        ended = true;
+        break;
+      }
+      ray.origin += ray.direction * (distance + 2.0 * EPSILON) + portalShift(gate);
+      hit = intersectScene(ray.origin, ray.direction, 100.0);
+    }
+    if (ended || hit.id == -2) continue;
     vec3 point = ray.origin + ray.direction * hit.distance;
     Material material = surfaceMaterial(hit, point);
     radiance += ray.weight * material.color * material.emission;
@@ -629,7 +686,7 @@ const walls = WALL_NAMES.map((name, index) => {
 
 function wallLimits(wall) {
   const { axis, side } = wall;
-  const objectEdges = objects.map(object => object.position[axis] + side * halfExtent(object, axis));
+  const objectEdges = [...objects, ...portals].map(object => object.position[axis] + side * halfExtent(object, axis));
   const cameraEdge = camera.position[axis] + side * 0.18;
   return side < 0 ? [-30, Math.min(cameraEdge, ...objectEdges, ROOM_MAX[axis] - 0.4)]
     : [Math.max(cameraEdge, ...objectEdges, ROOM_MIN[axis] + 0.4), 30];
@@ -651,6 +708,7 @@ function wallSlab(wall) {
 }
 
 function halfExtent(object, axis) {
+  if (object.portal) return axis === 2 ? .015 : object.size;
   return object.extent?.[axis] ?? object.size;
 }
 
@@ -696,7 +754,7 @@ function stopFrame() {
 
 function renderObjectList() {
   objectList.replaceChildren();
-  for (const object of objects) {
+  for (const object of [...objects, ...portals]) {
     const row = document.createElement("li");
     const button = document.createElement("button");
     const swatch = document.createElement("span");
@@ -725,6 +783,8 @@ function showProperties() {
   properties.hidden = !selected;
   if (!selected) return;
   const wall = selected.axis !== undefined;
+  properties.querySelector(".material").hidden = !!selected.portal;
+  properties.querySelector("h2").textContent = selected.portal ? selected.name : "Материал";
   byId("remove-object").hidden = wall;
   sizeInput.closest("label").hidden = wall;
   for (const slider of sliders) {
@@ -783,6 +843,16 @@ function changeTransform(input, axis) {
   if (!selected) return;
   const value = input.valueAsNumber;
   if (Number.isFinite(value)) {
+    if (selected.portal && axis === undefined) {
+      const partner = portals[portals.indexOf(selected) ^ 1];
+      const size = clamp(value, .2, Math.min(2.45, (ROOM_MAX[0]-ROOM_MIN[0])/2, (ROOM_MAX[1]-ROOM_MIN[1])/2));
+      selected.size = partner.size = size;
+      constrainPosition(selected);
+      constrainPosition(partner);
+      sceneDirty = true;
+      showProperties();
+      return;
+    }
     if (selected.axis !== undefined) {
       if (axis === selected.axis) moveWall(selected, value);
       sceneDirty = true;
@@ -793,7 +863,11 @@ function changeTransform(input, axis) {
       selected.size = clamp(rounded(value), 0.2, 2.45);
       selected.extent = null;
     }
-    else selected.position[axis] = rounded(value);
+    else {
+      const target = [...selected.position];
+      target[axis] = rounded(value);
+      selected.position = moveThroughPortal(selected.position, target, selected);
+    }
     constrainPosition(selected);
     sceneDirty = true;
     scheduleFrame();
@@ -807,7 +881,7 @@ for (const [axis, input] of positionInputs.entries()) {
 sizeInput.addEventListener("change", () => changeTransform(sizeInput));
 
 function selectObject(object) {
-  if (!objects.includes(object) && !walls.includes(object)) return false;
+  if (!objects.includes(object) && !walls.includes(object) && !portals.includes(object)) return false;
   if (selected === object) return true;
   setStatus(byId("wall-status"));
   selected = object;
@@ -821,7 +895,7 @@ function selectObject(object) {
 objectList.addEventListener("click", (event) => {
   const button = event.target.closest("button[data-id]");
   if (!button) return;
-  selectObject(objects.find((object) => object.id === Number(button.dataset.id)));
+  selectObject([...objects, ...portals].find((object) => object.id === Number(button.dataset.id)));
 });
 
 function fitsAt(position, size) {
@@ -859,6 +933,64 @@ function openPosition(size) {
   return null;
 }
 
+const portals = [];
+const portalShape = byId("portal-shape");
+byId("add-portals").addEventListener("click", () => {
+  if (portals.length >= 6) { setStatus(editorStatus, "Можно создать до трёх пар."); return; }
+  const roomSize = ROOM_MAX.map((max, axis) => max - ROOM_MIN[axis]);
+  const size = Math.min(1.05, roomSize[0] / 5, roomSize[1] / 3);
+  const shape = portalShape.value;
+  const color = ["#55c8ff", "#f698eb", "#ffc879"][portals.length / 2];
+  const pair = [0, 1].map(side => ({
+    id: nextId++, name: "Портал " + (portals.length / 2 + 1) + (side ? " Б" : " А"),
+    portal: true, type: shape === "round" ? "sphere" : "box", shape, color, emission: 0, size,
+    position: ROOM_MIN.map((min, axis) => min + roomSize[axis] * (
+      axis === 0 ? (side ? .71 : .29) : axis === 1 ? .36 : (side ? .27 : .68) + (portals.length / 2) * .045)),
+  }));
+  portals.push(...pair);
+  selected = pair[0];
+  setStatus(editorStatus);
+  setStatus(byId("wall-status"));
+  renderObjectList();
+  showProperties();
+  sceneDirty = true;
+});
+
+function moveThroughPortal(start, finish, object) {
+  const dz = finish[2] - start[2];
+  if (!dz || object?.portal) return finish;
+  let first = 2;
+  let destination = finish;
+  const extent = object ? object.position.map((_, axis) => halfExtent(object, axis)) : [.13, .13, .13];
+  for (const [index, gate] of portals.entries()) {
+    const distance = gate.position[2] - start[2];
+    const crossing = distance / dz;
+    const radius = extent[2];
+    if (crossing <= 0 || (distance - Math.sign(dz) * radius) / dz > 1) continue;
+    const contact = Math.min(1, crossing);
+    const x = Math.abs(start[0] + (finish[0] - start[0]) * contact - gate.position[0]);
+    const y = Math.abs(start[1] + (finish[1] - start[1]) * contact - gate.position[1]);
+    if (gate.shape === "round"
+        ? Math.hypot(Math.max(0, x - extent[0]), Math.max(0, y - extent[1])) > gate.size
+        : x - extent[0] > gate.size || y - extent[1] > gate.size) continue;
+    const fits = gate.shape === "round"
+      ? (object?.type === "box" ? Math.hypot(x + extent[0], y + extent[1])
+        : Math.min(Math.hypot(x, y) + Math.max(extent[0], extent[1]), Math.hypot(x + extent[0], y + extent[1]))) <= gate.size
+      : x + extent[0] <= gate.size && y + extent[1] <= gate.size;
+    if (fits && crossing > 1) continue;
+    const exit = portals[index ^ 1];
+    const moved = finish.map((value, axis) => value + exit.position[axis] - gate.position[axis]);
+    moved[2] += Math.sign(dz) * 0.003;
+    const inside = moved.every((value, axis) =>
+      value - extent[axis] >= ROOM_MIN[axis] && value + extent[axis] <= ROOM_MAX[axis]);
+    const time = fits && inside ? crossing : Math.max(0, (distance - Math.sign(dz) * (radius + .002)) / dz);
+    if (time >= first) continue;
+    first = time;
+    destination = fits && inside ? moved : start.map((value, axis) => value + time * (finish[axis] - value));
+  }
+  return destination;
+}
+
 addButton.addEventListener("click", () => {
   if (objects.length >= MAX_OBJECTS) return;
   const size = 0.55;
@@ -880,9 +1012,15 @@ addButton.addEventListener("click", () => {
 
 byId("remove-object").addEventListener("click", () => {
   const index = objects.indexOf(selected);
-  if (index < 0) return;
-  objects.splice(index, 1);
-  selected = objects[Math.min(index, objects.length - 1)];
+  if (selected?.portal) {
+    const portalIndex = portals.indexOf(selected);
+    portals.splice(portalIndex - portalIndex % 2, 2);
+    selected = objects[0];
+  } else {
+    if (index < 0) return;
+    objects.splice(index, 1);
+    selected = objects[Math.min(index, objects.length - 1)];
+  }
   setStatus(editorStatus);
   renderObjectList();
   showProperties();
@@ -935,7 +1073,7 @@ function project(point, bounds, axes) {
 }
 
 function updateGizmo() {
-  gizmo.hidden = !selected || tool === null || !!look || !renderer;
+  gizmo.hidden = !selected || (selected.portal && tool === 1) || tool === null || !!look || !renderer;
   if (gizmo.hidden) return;
   const bounds = canvas.getBoundingClientRect();
   const axes = cameraAxes();
@@ -1056,7 +1194,13 @@ window.addEventListener("pointermove", (event) => {
   if (drag?.id === event.pointerId && drag.object === selected) {
     const offset = ((event.clientX - drag.x) * drag.dx + (event.clientY - drag.y) * drag.dy) * drag.units;
     if (selected.axis !== undefined) moveWall(selected, drag.position[drag.axis] + drag.sign * offset);
-    else if (drag.tool === 0) selected.position[drag.axis] = drag.position[drag.axis] + drag.sign * offset;
+    else if (drag.tool === 0) {
+      const target = [...drag.position];
+      target[drag.axis] += drag.sign * offset;
+      const moved = moveThroughPortal(selected.position, target, selected);
+      if (moved.some((value, axis) => axis !== drag.axis && value !== selected.position[axis])) drag = null;
+      selected.position = moved;
+    }
     else {
       const axis = drag.axis;
       const fixed = drag.position[axis] - drag.sign * drag.extent[axis];
@@ -1115,7 +1259,7 @@ function moveCamera(delta) {
     const direction = forward * axes.forward[axis] + sideways * axes.right[axis];
     return clamp(value + step * direction, ROOM_MIN[axis] + 0.18, ROOM_MAX[axis] - 0.18);
   });
-  camera.position = next;
+  camera.position = moveThroughPortal(camera.position, next);
 }
 
 function makeRenderer() {
@@ -1145,7 +1289,7 @@ function makeRenderer() {
 
   const path = createProgram(pathSource, [
     "uCamera", "uCameraBasis", "uResolution", "uPanorama", "uObjectCount", "uGeometry[0]", "uExtent[0]",
-    "uMaterial[0]", "uOptics[0]", "uLightCount", "uLights[0]",
+    "uMaterial[0]", "uOptics[0]", "uLightCount", "uLights[0]", "uPortalCount", "uPortals[0]", "uRoundPortals[0]",
   ]);
   const display = createProgram(displaySource, ["uImage", "uSurface", "uSelection", "uWallSelection"]);
   gl.deleteShader(vertex);
@@ -1218,6 +1362,15 @@ function makeRenderer() {
 
     const u = path.uniforms;
     gl.uniform1i(u.uObjectCount, sceneObjects.length);
+    const gates = new Float32Array(24);
+    const round = new Int32Array(6);
+    for (const [index, portal] of portals.entries()) {
+      gates.set([...portal.position, portal.size], index * 4);
+      round[index] = Number(portal.shape === "round");
+    }
+    gl.uniform1i(u.uPortalCount, portals.length);
+    gl.uniform4fv(u["uPortals[0]"], gates);
+    gl.uniform1iv(u["uRoundPortals[0]"], round);
     gl.uniform4fv(u["uGeometry[0]"], geometry);
     gl.uniform3fv(u["uExtent[0]"], extents);
     gl.uniform4fv(u["uMaterial[0]"], materials);
@@ -1246,7 +1399,7 @@ function makeRenderer() {
     gl.useProgram(display.program);
     gl.uniform1i(display.uniforms.uImage, 0);
     gl.uniform1i(display.uniforms.uSurface, 1);
-    gl.uniform1f(display.uniforms.uSelection, selected ? (drawnObjects.indexOf(selected) + 2) / 255 : -1);
+    gl.uniform1f(display.uniforms.uSelection, selected ? ((selected.portal ? 32 + portals.indexOf(selected) : drawnObjects.indexOf(selected)) + 2) / 255 : -1);
     gl.uniform1i(display.uniforms.uWallSelection, Number(selected?.axis !== undefined));
     gl.activeTexture(gl.TEXTURE1);
     gl.bindTexture(gl.TEXTURE_2D, surfaceTexture);
@@ -1265,7 +1418,7 @@ function makeRenderer() {
     gl.readPixels(column, row, 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, pickBytes);
     gl.bindFramebuffer(gl.READ_FRAMEBUFFER, null);
     const id = pickBytes[3] - 2;
-    return drawnObjects[id] ?? null;
+    return (id >= 32 ? portals[id - 32] : drawnObjects[id]) ?? null;
   }
 
   return { resize, draw, pick };
