@@ -4,7 +4,7 @@
 
 ## Windows
 
-Скачайте `RayLab-Windows-x64.exe` из раздела [Releases](https://github.com/Bistry-Yarik/-Ray-Tracing-Test-/releases) и запустите двойным кликом. Приложению нужен Microsoft Edge WebView2 Runtime, который обычно уже установлен в Windows 10 и 11.
+Запустите готовый `RayLab-Windows-x64.exe` двойным кликом. Приложению нужен Microsoft Edge WebView2 Runtime, который обычно уже установлен в Windows 10 и 11.
 
 Для сборки на Windows с Go 1.24 или новее:
 
