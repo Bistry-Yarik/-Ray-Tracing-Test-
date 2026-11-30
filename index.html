@@ -179,6 +179,7 @@ input[type="color"] { width: 37px; height: 27px; padding: 2px; border: 1px solid
         </div>
         <div><button type="button" class="button secondary" id="move-tool" aria-pressed="false">E · Перемещение</button> <button type="button" class="button secondary" id="scale-tool" aria-pressed="false">Q · Масштаб</button></div>
       </div>
+      <p id="look-status" role="status" hidden></p>
     </section>
 
     <aside class="sidebar" aria-label="Редактор сцены">
@@ -933,7 +934,19 @@ canvas.addEventListener("pointerdown", (event) => {
   if (event.button !== 2 || !renderer || drag) return;
   event.preventDefault();
   canvas.focus({ preventScroll: true });
-  look = { id: event.pointerId, x: event.clientX, y: event.clientY };
+  look = { id: event.pointerId };
+  const request = look;
+  const failed = () => {
+    if (look !== request) return;
+    stopLook();
+    setStatus(byId("look-status"), "Браузер не разрешил зафиксировать курсор.");
+  };
+  setStatus(byId("look-status"));
+  try {
+    canvas.requestPointerLock()?.catch(failed);
+  } catch {
+    failed();
+  }
 });
 canvas.addEventListener("click", (event) => {
   if (!renderer || look) return;
@@ -943,14 +956,32 @@ canvas.addEventListener("click", (event) => {
     (event.clientY - bounds.top) / bounds.height));
 });
 
+function stopLook() {
+  look = null;
+  if (document.pointerLockElement === canvas) document.exitPointerLock();
+}
+
+document.addEventListener("pointerlockchange", () => {
+  if (!look) stopLook();
+  else if (document.pointerLockElement !== canvas) look = null;
+});
+document.addEventListener("pointerlockerror", () => {
+  if (!look || document.pointerLockElement === canvas) return;
+  stopLook();
+  setStatus(byId("look-status"), "Браузер не разрешил зафиксировать курсор.");
+});
+window.addEventListener("mouseup", (event) => {
+  if (event.button === 2) stopLook();
+});
+window.addEventListener("mousemove", (event) => {
+  if (!look || document.pointerLockElement !== canvas) return;
+  if (!(event.buttons & 2)) { stopLook(); return; }
+  camera.yaw = (camera.yaw + event.movementX * 0.0024) % (2 * Math.PI);
+  camera.pitch = clamp(camera.pitch - event.movementY * 0.0024, -1.55, 1.55);
+});
+
 window.addEventListener("pointermove", (event) => {
-  if (look?.id === event.pointerId) {
-    if (!(event.buttons & 2)) { look = null; return; }
-    camera.yaw = (camera.yaw + (event.clientX - look.x) * 0.0024) % (2 * Math.PI);
-    camera.pitch = clamp(camera.pitch - (event.clientY - look.y) * 0.0024, -1.55, 1.55);
-    look.x = event.clientX;
-    look.y = event.clientY;
-  } else if (drag?.id === event.pointerId && drag.object === selected) {
+  if (drag?.id === event.pointerId && drag.object === selected) {
     const offset = ((event.clientX - drag.x) * drag.dx + (event.clientY - drag.y) * drag.dy) * drag.units;
     if (drag.tool === 0) selected.position[drag.axis] = drag.position[drag.axis] + offset;
     else selected.size = clamp(drag.size + offset, 0.2, 2.45);
@@ -961,15 +992,15 @@ window.addEventListener("pointermove", (event) => {
 });
 
 function endPointer(event) {
-  if (look?.id === event.pointerId && (event.type === "pointercancel" || !(event.buttons & 2))) look = null;
+  if (look?.id === event.pointerId && (event.type === "pointercancel" || !(event.buttons & 2))) stopLook();
   if (drag?.id === event.pointerId) drag = null;
 }
 window.addEventListener("pointerup", endPointer);
 window.addEventListener("pointercancel", endPointer);
-window.addEventListener("blur", () => { look = null; drag = null; });
+window.addEventListener("blur", () => { stopLook(); drag = null; });
 document.addEventListener("keydown", (event) => {
   if (event.target !== canvas && event.target !== document.body) return;
-  if (event.code === "Escape") { look = null; drag = null; tool = null;
+  if (event.code === "Escape") { stopLook(); drag = null; tool = null;
     toolButtons.forEach((button) => button.setAttribute("aria-pressed", "false"));
     keys.clear(); return; }
   if (event.code === "KeyE" || event.code === "KeyQ") {
@@ -987,7 +1018,7 @@ document.addEventListener("keyup", (event) => keys.delete(event.code));
 window.addEventListener("blur", () => keys.clear());
 document.addEventListener("visibilitychange", () => {
   keys.clear();
-  look = null;
+  stopLook();
   drag = null;
   if (document.hidden) stopFrame();
   else scheduleFrame();
@@ -1192,6 +1223,7 @@ function showRenderError(error) {
 
 canvas.addEventListener("webglcontextlost", (event) => {
   event.preventDefault();
+  stopLook();
   stopFrame();
   renderer = null;
   gizmo.hidden = true;
