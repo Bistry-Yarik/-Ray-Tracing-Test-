@@ -59,7 +59,7 @@ type gpuObject struct {
 type gpuScene struct {
 	Frame                   [4]uint32
 	Eye, Right, Up, Forward float4
-	Objects                 [60]gpuObject
+	Objects                 [62]gpuObject
 }
 
 type d3dRenderer struct {
@@ -280,12 +280,16 @@ func packScene(s *renderScene) gpuScene {
 		data.Right[3] = 1
 	}
 	for i, o := range s.Objects {
+		var player float32
+		if o.Player {
+			player = 1
+		}
 		data.Objects[i] = gpuObject{
 			Center:   vector4(o.Position, float32(o.Shape)),
 			Rotation: float4{float32(o.Rotation[0]), float32(o.Rotation[1]), float32(o.Rotation[2]), float32(o.Rotation[3])},
 			Extent:   vector4(o.Extent, float32(o.Partner)),
 			Color:    vector4(o.Color, float32(o.Glow)),
-			Optics:   float4{float32(o.Reflection), float32(o.Glass), float32(o.Dispersion)},
+			Optics:   float4{float32(o.Reflection), float32(o.Glass), float32(o.Dispersion), player},
 			Transfer: float4{float32(o.Clip[0]), float32(o.Clip[1]), float32(o.Pick), float32(o.refractiveIndex())},
 		}
 	}

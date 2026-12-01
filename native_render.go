@@ -36,6 +36,7 @@ type renderObject struct {
 	Reflection, Glass, Glow float64
 	IOR, Dispersion         float64
 	Rotation                [4]float64
+	Player                  bool
 }
 
 func (o *renderObject) visibleHit(distance float64, origin, direction vector) bool {
@@ -86,6 +87,9 @@ func (s *renderScene) intersect(origin, direction vector, limit float64) rayHit 
 	hit := rayHit{t: limit, index: -1}
 	for i := range s.Objects {
 		o := &s.Objects[i]
+		if o.Player && origin == s.Position {
+			continue
+		}
 		local := origin.add(o.Position, -1).rotate(o.Rotation, true)
 		localRay := direction.rotate(o.Rotation, true)
 		var t float64
@@ -224,15 +228,12 @@ func (s *renderScene) lighting(point, normal vector, current int) vector {
 	return light
 }
 
-func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64, budget *int, spectrum int) vector {
+func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64, budget *int, spectrum int, crossedPortal bool) vector {
 	if *budget <= 0 {
 		return vector{}
 	}
 	*budget--
-	for hop := 0; hit.index >= 0 && s.Objects[hit.index].Shape >= 2; hop++ {
-		if hop >= 4 {
-			return vector{}
-		}
+	for hit.index >= 0 && s.Objects[hit.index].Shape >= 2 {
 		portal := &s.Objects[hit.index]
 		point := origin.add(direction, hit.t)
 		x, y := math.Abs(point[0]-portal.Position[0]), math.Abs(point[1]-portal.Position[1])
@@ -243,6 +244,14 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		if edge > portal.Extent[0]*.95 {
 			return portal.Color
 		}
+		if *budget <= 0 || (crossedPortal && depth == 0) {
+			return vector{}
+		}
+		*budget--
+		if crossedPortal {
+			depth--
+		}
+		crossedPortal = true
 		origin = portalPoint(point, portal, &s.Objects[portal.Partner]).add(direction, 2*rayBias)
 		hit = s.intersect(origin, direction, 100)
 	}
@@ -306,7 +315,7 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		if transmission > .005 {
 			back := point.add(normal, -2*rayBias)
 			out := direction.scale(eta).add(normal, eta*incidence-math.Sqrt(d))
-			seen := s.trace(back, out, s.intersect(back, out, 100), depth-1, budget, mask)
+			seen := s.trace(back, out, s.intersect(back, out, 100), depth-1, budget, mask, crossedPortal)
 			for axis := range color {
 				if mask&(1<<axis) != 0 {
 					color[axis] += transmission * seen[axis] * (.6 + .4*o.Color[axis])
@@ -316,7 +325,7 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 	}
 	if max(reflection[0], reflection[1], reflection[2]) > .005 {
 		out := direction.add(normal, 2*incidence)
-		seen := s.trace(front, out, s.intersect(front, out, 100), depth-1, budget, spectrum)
+		seen := s.trace(front, out, s.intersect(front, out, 100), depth-1, budget, spectrum, crossedPortal)
 		for axis := range color {
 			color[axis] += reflection[axis] * seen[axis]
 		}
@@ -361,11 +370,11 @@ func renderFrame(s *renderScene) []byte {
 					}
 					hit := s.intersect(s.Position, direction, 100)
 					budget := 128
-					color := s.trace(s.Position, direction, hit, depth, &budget, 7)
+					color := s.trace(s.Position, direction, hit, depth, &budget, 7, false)
 					pick := 0
 					if hit.index >= 0 {
 						pick = s.Objects[hit.index].Pick
-						if pick == 0 {
+						if pick == 0 && !s.Objects[hit.index].Player {
 							pick = hit.index + 1
 						}
 					}
@@ -390,11 +399,11 @@ func (s *renderScene) valid() bool {
 	if depth := s.bounceLimit(); depth < 0 || depth != math.Trunc(depth) {
 		return false
 	}
-	if s.Width < 1 || s.Width > 2560 || s.Height < 1 || s.Height > 1440 || len(s.Objects) > 60 {
+	if s.Width < 1 || s.Width > 2560 || s.Height < 1 || s.Height > 1440 || len(s.Objects) > 62 {
 		return false
 	}
 	for _, o := range s.Objects {
-		if o.refractiveIndex() < 1 || o.refractiveIndex() > 3 || o.Dispersion < 0 || o.Dispersion > .3 || o.Pick < 0 || o.Pick > 60 || (o.Clip[1] != 0 && math.Abs(o.Clip[1]) != 1) || o.Shape < 0 || o.Shape > 3 || min(o.Extent[0], o.Extent[1], o.Extent[2]) <= 0 ||
+		if o.refractiveIndex() < 1 || o.refractiveIndex() > 3 || o.Dispersion < 0 || o.Dispersion > .3 || o.Pick < 0 || o.Pick > 62 || (o.Clip[1] != 0 && math.Abs(o.Clip[1]) != 1) || o.Shape < 0 || o.Shape > 3 || min(o.Extent[0], o.Extent[1], o.Extent[2]) <= 0 ||
 			o.Reflection < 0 || o.Reflection > 1 || o.Glass < 0 || o.Glass > 1 || o.Glow < 0 || o.Glow > 1 ||
 			min(o.Color[0], o.Color[1], o.Color[2]) < 0 || max(o.Color[0], o.Color[1], o.Color[2]) > 1 {
 			return false

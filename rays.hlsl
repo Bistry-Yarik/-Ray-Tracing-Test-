@@ -12,7 +12,7 @@ cbuffer Scene : register(b0) {
     float4 right; // w: panoramic projection
     float4 up;
     float4 forward; // w: maximum optical bounces
-    Object objects[60];
+    Object objects[62];
 };
 RWBuffer<uint> pixels : register(u0);
 static const float epsilon = 0.002;
@@ -39,6 +39,7 @@ Hit intersectScene(float3 origin, float3 direction, float limit) {
     hit.normal = 0;
     [loop] for (uint i = 0; i < frame.z; ++i) {
         Object object = objects[i];
+        if (object.optics.w != 0 && all(origin == eye.xyz)) continue;
         float3 q = origin - object.center.xyz;
         float3 e = object.extent.xyz;
         int shape = (int)object.center.w;
@@ -145,6 +146,7 @@ struct Ray {
     float3 direction;
     float3 energy;
     int depth;
+    bool crossedPortal;
 };
 
 // Each of the 32 threads owns a disjoint 16-slot stack. FXC can index
@@ -156,7 +158,7 @@ groupshared float4 energies[512];
 void pushRay(uint start, inout int count, Ray ray, int limit) {
     if (count < limit && max(ray.energy.x, max(ray.energy.y, ray.energy.z)) >= .005) {
         origins[start + count] = float4(ray.origin, ray.depth);
-        directions[start + count] = float4(ray.direction, 0);
+        directions[start + count] = float4(ray.direction, ray.crossedPortal ? 1 : 0);
         energies[start + count] = float4(ray.energy, 0);
         count++;
     }
@@ -176,6 +178,7 @@ float addTransmission(uint start, inout int count, Ray ray, float3 position,
     child.direction = direction;
     child.energy = spectrum * glass * (1 - fresnel) * tint;
     child.depth = ray.depth + 1;
+    child.crossedPortal = ray.crossedPortal;
     pushRay(start, count, child, 15);
     return glass * fresnel;
 }
@@ -195,9 +198,10 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex) {
         ray.direction = directions[stackStart + count].xyz;
         ray.energy = energies[stackStart + count].xyz;
         ray.depth = (int)origins[stackStart + count].w;
+        ray.crossedPortal = directions[stackStart + count].w != 0;
         Hit hit = first;
         if (ray.depth != 0) hit = intersectScene(ray.origin, ray.direction, 100);
-        [loop] for (int hop = 0; hop < 4 && hit.id >= 0; ++hop) {
+        [loop] for (int hop = 0; hop <= 128 && hit.id >= 0; ++hop) {
             Object gate = objects[hit.id];
             if (gate.center.w < 2) break;
             float3 position = ray.origin + ray.direction * hit.distance;
@@ -208,6 +212,13 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex) {
                 hit.id = -1;
                 break;
             }
+            if (steps >= 128 || (ray.crossedPortal && ray.depth >= (int)forward.w)) {
+                hit.id = -1;
+                break;
+            }
+            ++steps;
+            if (ray.crossedPortal) ++ray.depth;
+            ray.crossedPortal = true;
             ray.origin = portalPoint(position, gate, objects[(int)gate.extent.w]) + ray.direction * (2 * epsilon);
             hit = intersectScene(ray.origin, ray.direction, 100);
         }
@@ -247,6 +258,7 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex) {
         reflected.direction = reflect(ray.direction, normal);
         reflected.energy = ray.energy * reflection;
         reflected.depth = ray.depth + 1;
+        reflected.crossedPortal = ray.crossedPortal;
         pushRay(stackStart, count, reflected, 16);
     }
     return result;
@@ -267,7 +279,7 @@ void main(uint3 thread : SV_DispatchThreadID, uint threadIndex : SV_GroupIndex) 
     Hit hit = intersectScene(eye.xyz, direction, 100);
     float3 color = trace(eye.xyz, direction, hit, threadIndex);
     uint id = hit.id < 0 ? 0 : (uint)objects[hit.id].transfer.z;
-    if (id == 0 && hit.id >= 0) id = (uint)(hit.id + 1);
+    if (id == 0 && hit.id >= 0 && objects[hit.id].optics.w == 0) id = (uint)(hit.id + 1);
     if (id > 0 && id == frame.w) color = .88 * color + .035;
     uint3 rgb = (uint3)(255 * sqrt(saturate(color / (1 + color))));
     pixels[thread.y * frame.x + thread.x] = rgb.r | (rgb.g << 8) | (rgb.b << 16) | (id << 24);
