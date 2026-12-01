@@ -188,7 +188,8 @@ float addTransmission(uint start, inout int count, Ray ray, float3 position,
     return glass * fresnel;
 }
 
-float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex) {
+float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex, out int visibleID) {
+    visibleID = -1;
     uint stackStart = threadIndex * 16;
     origins[stackStart] = float4(origin, 0);
     directions[stackStart] = float4(direction, 0);
@@ -198,6 +199,7 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex) {
     [loop] for (int steps = 0; steps < 128; ++steps) {
         if (count == 0) break;
         --count;
+        bool primary = steps == 0;
         Ray ray;
         ray.origin = origins[stackStart + count].xyz;
         ray.direction = directions[stackStart + count].xyz;
@@ -234,6 +236,7 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex) {
         if (hit.id < 0) continue;
         Object object = objects[hit.id];
         if (object.center.w >= 2) continue;
+        if (primary) visibleID = hit.id;
         float3 surfacePoint = ray.origin + ray.direction * hit.distance;
         bool front = dot(ray.direction, hit.normal) < 0;
         float3 normal = front ? hit.normal : -hit.normal;
@@ -286,10 +289,12 @@ void main(uint3 thread : SV_DispatchThreadID, uint threadIndex : SV_GroupIndex) 
         direction = normalize(forward.xyz + right.xyz * (.625 * uv.x * frame.x / frame.y) + up.xyz * (.625 * uv.y));
     }
     Hit hit = intersectScene(eye.xyz, direction, 100, true);
-    float3 color = trace(eye.xyz, direction, hit, threadIndex);
+    int visibleID;
+    float3 color = trace(eye.xyz, direction, hit, threadIndex, visibleID);
     uint id = hit.id < 0 ? 0 : (uint)objects[hit.id].transfer.z;
     if (id == 0 && hit.id >= 0 && objects[hit.id].optics.w == 0) id = (uint)(hit.id + 1);
-    if (id > 0 && id == frame.w) color = .88 * color + .035;
+    uint visiblePick = visibleID < 0 ? 0 : (uint)objects[visibleID].transfer.z;
+    if (frame.w > 0 && (id == frame.w || visiblePick == frame.w)) color = .88 * color + .035;
     uint3 rgb = (uint3)(255 * sqrt(saturate(color / (1 + color))));
     pixels[thread.y * frame.x + thread.x] = rgb.r | (rgb.g << 8) | (rgb.b << 16) | (id << 24);
 }

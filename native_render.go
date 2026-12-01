@@ -230,7 +230,7 @@ func (s *renderScene) lighting(point, normal vector, current int) vector {
 	return light
 }
 
-func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64, budget *int, spectrum int, crossedPortal bool) vector {
+func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64, budget *int, spectrum int, crossedPortal bool, visiblePick *int) vector {
 	if *budget <= 0 {
 		return vector{}
 	}
@@ -267,6 +267,9 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		return rimLight
 	}
 	o := &s.Objects[hit.index]
+	if visiblePick != nil {
+		*visiblePick = o.Pick
+	}
 	point := origin.add(direction, hit.t)
 	normal := hit.normal
 	entering := direction.dot(normal) <= 0
@@ -323,7 +326,7 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		if transmission > .005 {
 			back := point.add(normal, -2*rayBias)
 			out := direction.scale(eta).add(normal, eta*incidence-math.Sqrt(d))
-			seen := s.trace(back, out, s.intersect(back, out, 100), depth-1, budget, mask, crossedPortal)
+			seen := s.trace(back, out, s.intersect(back, out, 100), depth-1, budget, mask, crossedPortal, nil)
 			for axis := range color {
 				if mask&(1<<axis) != 0 {
 					color[axis] += transmission * seen[axis] * (.6 + .4*o.Color[axis])
@@ -333,7 +336,7 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 	}
 	if max(reflection[0], reflection[1], reflection[2]) > .005 {
 		out := direction.add(normal, 2*incidence)
-		seen := s.trace(front, out, s.intersect(front, out, 100), depth-1, budget, spectrum, crossedPortal)
+		seen := s.trace(front, out, s.intersect(front, out, 100), depth-1, budget, spectrum, crossedPortal, nil)
 		for axis := range color {
 			color[axis] += reflection[axis] * seen[axis]
 		}
@@ -378,7 +381,8 @@ func renderFrame(s *renderScene) []byte {
 					}
 					hit := s.intersect(s.Position, direction, 100)
 					budget := 128
-					color := s.trace(s.Position, direction, hit, depth, &budget, 7, false)
+					visiblePick := 0
+					color := s.trace(s.Position, direction, hit, depth, &budget, 7, false, &visiblePick)
 					pick := 0
 					if hit.index >= 0 {
 						pick = s.Objects[hit.index].Pick
@@ -388,7 +392,7 @@ func renderFrame(s *renderScene) []byte {
 					}
 					pixel := y*s.Width + x
 					for channel, value := range color {
-						if pick > 0 && pick == s.Selected+1 {
+						if s.Selected >= 0 && (pick == s.Selected+1 || visiblePick == s.Selected+1) {
 							value = .88*value + .035
 						}
 						frame[pixel*4+channel] = uint8(255 * math.Sqrt(value/(1+value)))
