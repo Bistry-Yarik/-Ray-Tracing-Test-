@@ -12,6 +12,9 @@ cbuffer Scene : register(b0) {
     float4 right; // w: panoramic projection
     float4 up;
     float4 forward; // w: maximum optical bounces
+    uint4 counts; // light count, portal count
+    uint4 lightIndices[16];
+    uint4 portalIndices[16];
     Object objects[62];
 };
 RWBuffer<uint> pixels : register(u0);
@@ -32,7 +35,7 @@ float3 rotateVector(float3 p, float4 q) {
     return p + 2 * cross(q.xyz, cross(q.xyz, p) + q.w * p);
 }
 
-Hit intersectScene(float3 origin, float3 direction, float limit) {
+Hit intersectScene(float3 origin, float3 direction, float limit, bool needNormal) {
     Hit hit;
     hit.distance = limit;
     hit.id = -1;
@@ -65,11 +68,13 @@ Hit intersectScene(float3 origin, float3 direction, float limit) {
             if (near > far) continue;
             distance = visibleHit(object, near, origin, direction) ? near : far;
             if (distance <= epsilon || distance >= hit.distance) continue;
-            float3 f = (q + localRay * distance) / e;
-            float3 d = abs(f);
-            if (d.x >= d.y && d.x >= d.z) normal.x = sign(f.x);
-            else if (d.y >= d.z) normal.y = sign(f.y);
-            else normal.z = sign(f.z);
+            if (needNormal) {
+                float3 f = (q + localRay * distance) / e;
+                float3 d = abs(f);
+                if (d.x >= d.y && d.x >= d.z) normal.x = sign(f.x);
+                else if (d.y >= d.z) normal.y = sign(f.y);
+                else normal.z = sign(f.z);
+            }
         } else {
             float3 d = localRay / e;
             q /= e;
@@ -80,12 +85,12 @@ Hit intersectScene(float3 origin, float3 direction, float limit) {
             distance = (-b - root) / a;
             if (!visibleHit(object, distance, origin, direction)) distance = (-b + root) / a;
             if (distance <= epsilon || distance >= hit.distance) continue;
-            normal = normalize((q + d * distance) / e);
+            if (needNormal) normal = normalize((q + d * distance) / e);
         }
         if (distance < hit.distance && visibleHit(object, distance, origin, direction)) {
             hit.distance = distance;
             hit.id = (int)i;
-            hit.normal = rotateVector(normal, object.rotation);
+            if (needNormal) hit.normal = rotateVector(normal, object.rotation);
         }
     }
     return hit;
@@ -108,14 +113,14 @@ float3 lightAlong(float3 surfacePoint, float3 normal, Object source, int lightID
     float3 direction = delta / distance;
     float cosine = dot(normal, direction);
     if (cosine <= 0) return 0;
-    Hit hit = intersectScene(surfacePoint, direction, distance);
+    Hit hit = intersectScene(surfacePoint, direction, distance, false);
     if (gate >= 0) {
         if (hit.id != gate) return 0;
         Object entry = objects[gate];
         Object destination = objects[(int)entry.extent.w];
         float remaining = (distance - hit.distance) * destination.extent.x / entry.extent.x;
         float3 exitPosition = portalPoint(surfacePoint + direction * hit.distance, entry, destination);
-        hit = intersectScene(exitPosition + direction * (2 * epsilon), direction, remaining - 2 * epsilon);
+        hit = intersectScene(exitPosition + direction * (2 * epsilon), direction, remaining - 2 * epsilon, false);
     }
     float transmission = 1;
     if (hit.id >= 0 && hit.id != lightID) {
@@ -128,14 +133,14 @@ float3 lightAlong(float3 surfacePoint, float3 normal, Object source, int lightID
 
 float3 lighting(float3 surfacePoint, float3 normal, int surface) {
     float3 color = 0;
-    [loop] for (uint i = 0; i < frame.z; ++i) {
+    [loop] for (uint n = 0; n < counts.x; ++n) {
+        int i = (int)lightIndices[n / 4][n % 4];
+        if (i == surface) continue;
         Object source = objects[i];
-        if (source.color.w <= 0 || (int)i == surface) continue;
-        color += lightAlong(surfacePoint, normal, source, (int)i, -1);
-        [loop] for (uint gate = 0; gate < frame.z; ++gate) {
-            Object portal = objects[gate];
-            if (portal.center.w < 2) continue;
-            color += lightAlong(surfacePoint, normal, source, (int)i, (int)gate);
+        color += lightAlong(surfacePoint, normal, source, i, -1);
+        [loop] for (uint p = 0; p < counts.y; ++p) {
+            int gate = (int)portalIndices[p / 4][p % 4];
+            color += lightAlong(surfacePoint, normal, source, i, gate);
         }
     }
     return color;
@@ -200,7 +205,7 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex) {
         ray.depth = (int)origins[stackStart + count].w;
         ray.crossedPortal = directions[stackStart + count].w != 0;
         Hit hit = first;
-        if (ray.depth != 0) hit = intersectScene(ray.origin, ray.direction, 100);
+        if (ray.depth != 0) hit = intersectScene(ray.origin, ray.direction, 100, true);
         [loop] for (int hop = 0; hop <= 128 && hit.id >= 0; ++hop) {
             Object gate = objects[hit.id];
             if (gate.center.w < 2) break;
@@ -220,7 +225,7 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex) {
             if (ray.crossedPortal) ++ray.depth;
             ray.crossedPortal = true;
             ray.origin = portalPoint(position, gate, objects[(int)gate.extent.w]) + ray.direction * (2 * epsilon);
-            hit = intersectScene(ray.origin, ray.direction, 100);
+            hit = intersectScene(ray.origin, ray.direction, 100, true);
         }
         if (hit.id < 0) continue;
         Object object = objects[hit.id];
@@ -276,7 +281,7 @@ void main(uint3 thread : SV_DispatchThreadID, uint threadIndex : SV_GroupIndex) 
     } else {
         direction = normalize(forward.xyz + right.xyz * (.625 * uv.x * frame.x / frame.y) + up.xyz * (.625 * uv.y));
     }
-    Hit hit = intersectScene(eye.xyz, direction, 100);
+    Hit hit = intersectScene(eye.xyz, direction, 100, true);
     float3 color = trace(eye.xyz, direction, hit, threadIndex);
     uint id = hit.id < 0 ? 0 : (uint)objects[hit.id].transfer.z;
     if (id == 0 && hit.id >= 0 && objects[hit.id].optics.w == 0) id = (uint)(hit.id + 1);

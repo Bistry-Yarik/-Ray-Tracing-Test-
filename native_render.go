@@ -6,8 +6,10 @@ import (
 	"net/http"
 	"net/url"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
+	"time"
 )
 
 type vector [3]float64
@@ -434,7 +436,9 @@ func serveNativeFrame(w http.ResponseWriter, r *http.Request, render func(*rende
 		http.Error(w, "Busy", http.StatusServiceUnavailable)
 		return
 	}
+	started := time.Now()
 	frame, backend, err := render(&scene)
+	w.Header().Set("X-RayLab-Render-MS", strconv.FormatInt(time.Since(started).Milliseconds(), 10))
 	w.Header().Set("X-RayLab-Backend", backend)
 	if err != nil {
 		detail := []rune(strings.ToValidUTF8(err.Error(), "?"))

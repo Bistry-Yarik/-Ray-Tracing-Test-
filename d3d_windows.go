@@ -59,6 +59,9 @@ type gpuObject struct {
 type gpuScene struct {
 	Frame                   [4]uint32
 	Eye, Right, Up, Forward float4
+	Counts                  [4]uint32
+	LightIndices            [64]uint32
+	PortalIndices           [64]uint32
 	Objects                 [62]gpuObject
 }
 
@@ -280,6 +283,14 @@ func packScene(s *renderScene) gpuScene {
 		data.Right[3] = 1
 	}
 	for i, o := range s.Objects {
+		if o.Glow > 0 {
+			data.LightIndices[data.Counts[0]] = uint32(i)
+			data.Counts[0]++
+		}
+		if o.Shape >= 2 {
+			data.PortalIndices[data.Counts[1]] = uint32(i)
+			data.Counts[1]++
+		}
 		var player float32
 		if o.Player {
 			player = 1
