@@ -4,6 +4,7 @@ struct Object {
     float4 color;
     float4 optics;
     float4 transfer;
+    float4 rotation;
 };
 cbuffer Scene : register(b0) {
     uint4 frame; // width, height, object count, selected ID + 1
@@ -27,12 +28,15 @@ bool visibleHit(Object object, float distance, float3 origin, float3 direction) 
         || object.transfer.y * (origin.z + direction.z * distance - object.transfer.x) >= -epsilon);
 }
 
+float3 rotateVector(float3 p, float4 q) {
+    return p + 2 * cross(q.xyz, cross(q.xyz, p) + q.w * p);
+}
+
 Hit intersectScene(float3 origin, float3 direction, float limit) {
     Hit hit;
     hit.distance = limit;
     hit.id = -1;
     hit.normal = 0;
-    float3 inverse = lerp(-1.0, 1.0, step(0.0, direction)) / max(abs(direction), 0.0000001);
     [loop] for (uint i = 0; i < frame.z; ++i) {
         Object object = objects[i];
         float3 q = origin - object.center.xyz;
@@ -40,12 +44,18 @@ Hit intersectScene(float3 origin, float3 direction, float limit) {
         int shape = (int)object.center.w;
         float distance;
         float3 normal = 0;
+        float3 localRay = direction;
+        if (any(object.rotation.xyz != 0)) {
+            q = rotateVector(q, object.rotation * float4(-1,-1,-1,1));
+            localRay = rotateVector(direction, object.rotation * float4(-1,-1,-1,1));
+        }
         if (shape >= 2) {
             if (abs(direction.z) < 0.000001) continue;
             distance = -q.z / direction.z;
             float2 uv = abs(q.xy + direction.xy * distance);
             if (any(uv > e.xy) || (shape == 3 && dot(uv, uv) > e.x * e.x)) continue;
         } else if (shape == 1) {
+            float3 inverse = lerp(-1.0, 1.0, step(0.0, localRay)) / max(abs(localRay), 0.0000001);
             float3 a = (-e - q) * inverse;
             float3 b = ( e - q) * inverse;
             float3 low = min(a, b), high = max(a, b);
@@ -54,13 +64,13 @@ Hit intersectScene(float3 origin, float3 direction, float limit) {
             if (near > far) continue;
             distance = visibleHit(object, near, origin, direction) ? near : far;
             if (distance <= epsilon || distance >= hit.distance) continue;
-            float3 f = (q + direction * distance) / e;
+            float3 f = (q + localRay * distance) / e;
             float3 d = abs(f);
             if (d.x >= d.y && d.x >= d.z) normal.x = sign(f.x);
             else if (d.y >= d.z) normal.y = sign(f.y);
             else normal.z = sign(f.z);
         } else {
-            float3 d = direction / e;
+            float3 d = localRay / e;
             q /= e;
             float a = dot(d, d), b = dot(q, d);
             float discriminant = b*b - a * (dot(q, q) - 1);
@@ -74,18 +84,23 @@ Hit intersectScene(float3 origin, float3 direction, float limit) {
         if (distance < hit.distance && visibleHit(object, distance, origin, direction)) {
             hit.distance = distance;
             hit.id = (int)i;
-            hit.normal = normal;
+            hit.normal = rotateVector(normal, object.rotation);
         }
     }
     return hit;
 }
 
-float3 portalShift(Object portal) {
-    return objects[(int)portal.extent.w].center.xyz - portal.center.xyz;
+float3 portalPoint(float3 position, Object entry, Object destination) {
+    return destination.center.xyz + (position - entry.center.xyz) * (destination.extent.x / entry.extent.x);
 }
 
-float3 lightAlong(float3 surfacePoint, float3 normal, Object source, int lightID, int gate, float3 shift) {
-    float3 delta = source.center.xyz - shift - surfacePoint;
+float3 lightAlong(float3 surfacePoint, float3 normal, Object source, int lightID, int gate) {
+    float3 lightPosition = source.center.xyz;
+    if (gate >= 0) {
+        Object entry = objects[gate];
+        lightPosition = portalPoint(lightPosition, objects[(int)entry.extent.w], entry);
+    }
+    float3 delta = lightPosition - surfacePoint;
     float distance2 = dot(delta, delta);
     if (distance2 < epsilon) return 0;
     float distance = sqrt(distance2);
@@ -95,8 +110,11 @@ float3 lightAlong(float3 surfacePoint, float3 normal, Object source, int lightID
     Hit hit = intersectScene(surfacePoint, direction, distance);
     if (gate >= 0) {
         if (hit.id != gate) return 0;
-        float step = hit.distance + 2 * epsilon;
-        hit = intersectScene(surfacePoint + direction * step + shift, direction, distance - step);
+        Object entry = objects[gate];
+        Object destination = objects[(int)entry.extent.w];
+        float remaining = (distance - hit.distance) * destination.extent.x / entry.extent.x;
+        float3 exitPosition = portalPoint(surfacePoint + direction * hit.distance, entry, destination);
+        hit = intersectScene(exitPosition + direction * (2 * epsilon), direction, remaining - 2 * epsilon);
     }
     float transmission = 1;
     if (hit.id >= 0 && hit.id != lightID) {
@@ -112,11 +130,11 @@ float3 lighting(float3 surfacePoint, float3 normal, int surface) {
     [loop] for (uint i = 0; i < frame.z; ++i) {
         Object source = objects[i];
         if (source.color.w <= 0 || (int)i == surface) continue;
-        color += lightAlong(surfacePoint, normal, source, (int)i, -1, 0);
+        color += lightAlong(surfacePoint, normal, source, (int)i, -1);
         [loop] for (uint gate = 0; gate < frame.z; ++gate) {
             Object portal = objects[gate];
             if (portal.center.w < 2) continue;
-            color += lightAlong(surfacePoint, normal, source, (int)i, (int)gate, portalShift(portal));
+            color += lightAlong(surfacePoint, normal, source, (int)i, (int)gate);
         }
     }
     return color;
@@ -190,7 +208,7 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex) {
                 hit.id = -1;
                 break;
             }
-            ray.origin = position + portalShift(gate) + ray.direction * (2 * epsilon);
+            ray.origin = portalPoint(position, gate, objects[(int)gate.extent.w]) + ray.direction * (2 * epsilon);
             hit = intersectScene(ray.origin, ray.direction, 100);
         }
         if (hit.id < 0) continue;

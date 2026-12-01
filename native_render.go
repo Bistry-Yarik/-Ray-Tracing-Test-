@@ -35,6 +35,7 @@ type renderObject struct {
 	Clip                    [2]float64
 	Reflection, Glass, Glow float64
 	IOR, Dispersion         float64
+	Rotation                [4]float64
 }
 
 func (o *renderObject) visibleHit(distance float64, origin, direction vector) bool {
@@ -69,11 +70,24 @@ type rayHit struct {
 	normal vector
 }
 
+func (v vector) rotate(q [4]float64, inverse bool) vector {
+	x, y, z, w := q[0], q[1], q[2], q[3]
+	if x == 0 && y == 0 && z == 0 {
+		return v
+	}
+	if inverse {
+		x, y, z = -x, -y, -z
+	}
+	a, b, c := 2*(y*v[2]-z*v[1]), 2*(z*v[0]-x*v[2]), 2*(x*v[1]-y*v[0])
+	return vector{v[0] + w*a + y*c - z*b, v[1] + w*b + z*a - x*c, v[2] + w*c + x*b - y*a}
+}
+
 func (s *renderScene) intersect(origin, direction vector, limit float64) rayHit {
 	hit := rayHit{t: limit, index: -1}
 	for i := range s.Objects {
 		o := &s.Objects[i]
-		local := origin.add(o.Position, -1)
+		local := origin.add(o.Position, -1).rotate(o.Rotation, true)
+		localRay := direction.rotate(o.Rotation, true)
 		var t float64
 		var normal vector
 		switch o.Shape {
@@ -93,7 +107,7 @@ func (s *renderScene) intersect(origin, direction vector, limit float64) rayHit 
 		case 1:
 			near, far := -math.MaxFloat64, math.MaxFloat64
 			nearAxis, farAxis := 0, 0
-			for axis, d := range direction {
+			for axis, d := range localRay {
 				e, p := o.Extent[axis], local[axis]
 				if math.Abs(d) < 1e-8 {
 					if math.Abs(p) > e {
@@ -116,13 +130,13 @@ func (s *renderScene) intersect(origin, direction vector, limit float64) rayHit 
 			if near > far {
 				continue
 			}
-			t, normal[nearAxis] = near, -math.Copysign(1, direction[nearAxis])
+			t, normal[nearAxis] = near, -math.Copysign(1, localRay[nearAxis])
 			if !o.visibleHit(t, origin, direction) {
 				normal = vector{}
-				t, normal[farAxis] = far, math.Copysign(1, direction[farAxis])
+				t, normal[farAxis] = far, math.Copysign(1, localRay[farAxis])
 			}
 		default:
-			q, d := local, direction
+			q, d := local, localRay
 			for axis, e := range o.Extent {
 				q[axis] /= e
 				d[axis] /= e
@@ -147,10 +161,14 @@ func (s *renderScene) intersect(origin, direction vector, limit float64) rayHit 
 			normal = normal.unit()
 		}
 		if t < hit.t && o.visibleHit(t, origin, direction) {
-			hit = rayHit{t, i, normal}
+			hit = rayHit{t, i, normal.rotate(o.Rotation, false)}
 		}
 	}
 	return hit
+}
+
+func portalPoint(point vector, entry, exit *renderObject) vector {
+	return exit.Position.add(point.add(entry.Position, -1), exit.Extent[0]/entry.Extent[0])
 }
 
 func (s *renderScene) lighting(point, normal vector, current int) vector {
@@ -161,15 +179,17 @@ func (s *renderScene) lighting(point, normal vector, current int) vector {
 		}
 		lamp := &s.Objects[index]
 		for gate := -1; gate < len(s.Objects); gate++ {
-			var shift vector
+			lampPoint := lamp.Position
+			var entry, exit *renderObject
 			if gate >= 0 {
-				entry := &s.Objects[gate]
+				entry = &s.Objects[gate]
 				if entry.Shape < 2 {
 					continue
 				}
-				shift = s.Objects[entry.Partner].Position.add(entry.Position, -1)
+				exit = &s.Objects[entry.Partner]
+				lampPoint = portalPoint(lampPoint, exit, entry)
 			}
-			offset := lamp.Position.add(shift, -1).add(point, -1)
+			offset := lampPoint.add(point, -1)
 			d2 := offset.dot(offset)
 			if d2 < rayBias {
 				continue
@@ -185,8 +205,9 @@ func (s *renderScene) lighting(point, normal vector, current int) vector {
 				if hit.index != gate {
 					continue
 				}
-				exit := point.add(direction, hit.t+2*rayBias).add(shift, 1)
-				hit = s.intersect(exit, direction, distance-hit.t-2*rayBias)
+				exitPoint := portalPoint(point.add(direction, hit.t), entry, exit).add(direction, 2*rayBias)
+				remaining := (distance-hit.t)*exit.Extent[0]/entry.Extent[0] - 2*rayBias
+				hit = s.intersect(exitPoint, direction, remaining)
 			}
 			attenuation := 1.0
 			if hit.index >= 0 && hit.index != index {
@@ -222,7 +243,7 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		if edge > portal.Extent[0]*.95 {
 			return portal.Color
 		}
-		origin = point.add(s.Objects[portal.Partner].Position.add(portal.Position, -1), 1).add(direction, 2*rayBias)
+		origin = portalPoint(point, portal, &s.Objects[portal.Partner]).add(direction, 2*rayBias)
 		hit = s.intersect(origin, direction, 100)
 	}
 	if hit.index < 0 {
@@ -373,7 +394,7 @@ func (s *renderScene) valid() bool {
 		return false
 	}
 	for _, o := range s.Objects {
-		if o.refractiveIndex() < 1 || o.refractiveIndex() > 3 || o.Dispersion < 0 || o.Dispersion > .3 || o.Pick < 0 || o.Pick > 60 || (o.Clip[1] != 0 && math.Abs(o.Clip[1]) != 1) || o.Shape < 0 || o.Shape > 3 || min(o.Extent[0], o.Extent[1], o.Extent[2]) < .005 ||
+		if o.refractiveIndex() < 1 || o.refractiveIndex() > 3 || o.Dispersion < 0 || o.Dispersion > .3 || o.Pick < 0 || o.Pick > 60 || (o.Clip[1] != 0 && math.Abs(o.Clip[1]) != 1) || o.Shape < 0 || o.Shape > 3 || min(o.Extent[0], o.Extent[1], o.Extent[2]) <= 0 ||
 			o.Reflection < 0 || o.Reflection > 1 || o.Glass < 0 || o.Glass > 1 || o.Glow < 0 || o.Glow > 1 ||
 			min(o.Color[0], o.Color[1], o.Color[2]) < 0 || max(o.Color[0], o.Color[1], o.Color[2]) > 1 {
 			return false

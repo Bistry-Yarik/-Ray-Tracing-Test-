@@ -54,6 +54,7 @@ type mappedBuffer struct {
 type float4 [4]float32
 type gpuObject struct {
 	Center, Extent, Color, Optics, Transfer float4
+	Rotation                                float4
 }
 type gpuScene struct {
 	Frame                   [4]uint32
@@ -281,6 +282,7 @@ func packScene(s *renderScene) gpuScene {
 	for i, o := range s.Objects {
 		data.Objects[i] = gpuObject{
 			Center:   vector4(o.Position, float32(o.Shape)),
+			Rotation: float4{float32(o.Rotation[0]), float32(o.Rotation[1]), float32(o.Rotation[2]), float32(o.Rotation[3])},
 			Extent:   vector4(o.Extent, float32(o.Partner)),
 			Color:    vector4(o.Color, float32(o.Glow)),
 			Optics:   float4{float32(o.Reflection), float32(o.Glass), float32(o.Dispersion)},
