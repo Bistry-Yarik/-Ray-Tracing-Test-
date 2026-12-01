@@ -5,6 +5,7 @@ struct Object {
     float4 optics;
     float4 transfer;
     float4 rotation;
+    float4 clip;
 };
 cbuffer Scene : register(b0) {
     uint4 frame; // width, height, object count, selected ID + 1
@@ -26,16 +27,15 @@ struct Hit {
     float3 normal;
 };
 
-bool visibleHit(Object object, float distance, float3 origin, float3 direction) {
-    return distance > epsilon && (object.transfer.y == 0
-        || object.transfer.y * (origin.z + direction.z * distance - object.transfer.x) >= -epsilon);
+bool visibleHit(Object object, float distance, float3 origin, float3 direction, float nearLimit) {
+    return distance > nearLimit && dot(object.clip, float4(origin + direction * distance, 1)) >= -0.000001;
 }
 
 float3 rotateVector(float3 p, float4 q) {
     return p + 2 * cross(q.xyz, cross(q.xyz, p) + q.w * p);
 }
 
-Hit intersectScene(float3 origin, float3 direction, float limit, bool needNormal) {
+Hit intersectScene(float3 origin, float3 direction, float limit, bool needNormal, float nearLimit) {
     Hit hit;
     hit.distance = limit;
     hit.id = -1;
@@ -54,9 +54,10 @@ Hit intersectScene(float3 origin, float3 direction, float limit, bool needNormal
             localRay = rotateVector(direction, object.rotation * float4(-1,-1,-1,1));
         }
         if (shape >= 2) {
-            if (abs(direction.z) < 0.000001) continue;
-            distance = -q.z / direction.z;
-            float2 uv = abs(q.xy + direction.xy * distance);
+            if (abs(localRay.z) < 0.000001) continue;
+            distance = -q.z / localRay.z;
+            if (distance <= epsilon) continue;
+            float2 uv = abs(q.xy + localRay.xy * distance);
             if (any(uv > e.xy) || (shape == 3 && dot(uv, uv) > e.x * e.x)) continue;
         } else if (shape == 1) {
             float3 inverse = lerp(-1.0, 1.0, step(0.0, localRay)) / max(abs(localRay), 0.0000001);
@@ -66,8 +67,8 @@ Hit intersectScene(float3 origin, float3 direction, float limit, bool needNormal
             float near = max(low.x, max(low.y, low.z));
             float far = min(high.x, min(high.y, high.z));
             if (near > far) continue;
-            distance = visibleHit(object, near, origin, direction) ? near : far;
-            if (distance <= epsilon || distance >= hit.distance) continue;
+            distance = visibleHit(object, near, origin, direction, nearLimit) ? near : far;
+            if (distance <= nearLimit || distance >= hit.distance) continue;
             if (needNormal) {
                 float3 f = (q + localRay * distance) / e;
                 float3 d = abs(f);
@@ -83,11 +84,11 @@ Hit intersectScene(float3 origin, float3 direction, float limit, bool needNormal
             if (discriminant < 0) continue;
             float root = sqrt(discriminant);
             distance = (-b - root) / a;
-            if (!visibleHit(object, distance, origin, direction)) distance = (-b + root) / a;
-            if (distance <= epsilon || distance >= hit.distance) continue;
+            if (!visibleHit(object, distance, origin, direction, nearLimit)) distance = (-b + root) / a;
+            if (distance <= nearLimit || distance >= hit.distance) continue;
             if (needNormal) normal = normalize((q + d * distance) / e);
         }
-        if (distance < hit.distance && visibleHit(object, distance, origin, direction)) {
+        if (distance < hit.distance && visibleHit(object, distance, origin, direction, nearLimit)) {
             hit.distance = distance;
             hit.id = (int)i;
             if (needNormal) hit.normal = rotateVector(normal, object.rotation);
@@ -96,8 +97,16 @@ Hit intersectScene(float3 origin, float3 direction, float limit, bool needNormal
     return hit;
 }
 
+Hit intersectScene(float3 origin, float3 direction, float limit, bool needNormal) {
+    return intersectScene(origin, direction, limit, needNormal, epsilon);
+}
+
+float3 portalDirection(float3 direction, Object entry, Object destination) {
+    return rotateVector(rotateVector(direction, entry.rotation * float4(-1,-1,-1,1)), destination.rotation);
+}
 float3 portalPoint(float3 position, Object entry, Object destination) {
-    return destination.center.xyz + (position - entry.center.xyz) * (destination.extent.x / entry.extent.x);
+    return destination.center.xyz + portalDirection(position - entry.center.xyz, entry, destination)
+        * (destination.extent.x / entry.extent.x);
 }
 
 float3 lightAlong(float3 surfacePoint, float3 normal, Object source, int lightID, int gate) {
@@ -120,7 +129,8 @@ float3 lightAlong(float3 surfacePoint, float3 normal, Object source, int lightID
         Object destination = objects[(int)entry.extent.w];
         float remaining = (distance - hit.distance) * destination.extent.x / entry.extent.x;
         float3 exitPosition = portalPoint(surfacePoint + direction * hit.distance, entry, destination);
-        hit = intersectScene(exitPosition + direction * (2 * epsilon), direction, remaining - 2 * epsilon, false);
+        float3 outgoing = portalDirection(direction, entry, destination);
+        hit = intersectScene(exitPosition + outgoing * (2 * epsilon), outgoing, remaining - 2 * epsilon, false);
     }
     float transmission = 1;
     if (hit.id >= 0 && hit.id != lightID) {
@@ -212,7 +222,8 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex, out i
             Object gate = objects[hit.id];
             if (gate.center.w < 2) break;
             float3 position = ray.origin + ray.direction * hit.distance;
-            float2 local = abs(position.xy - gate.center.xy) / gate.extent.xy;
+            float3 localPosition = rotateVector(position - gate.center.xyz, gate.rotation * float4(-1,-1,-1,1));
+            float2 local = abs(localPosition.xy) / gate.extent.xy;
             float edge = gate.center.w == 3 ? length(local) : max(local.x, local.y);
             if (edge > .95) {
                 float transmission = gate.optics.y;
@@ -230,8 +241,10 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex, out i
             ++steps;
             if (ray.crossedPortal) ++ray.depth;
             ray.crossedPortal = true;
-            ray.origin = portalPoint(position, gate, objects[(int)gate.extent.w]) + ray.direction * (2 * epsilon);
-            hit = intersectScene(ray.origin, ray.direction, 100, true);
+            Object destination = objects[(int)gate.extent.w];
+            ray.direction = portalDirection(ray.direction, gate, destination);
+            ray.origin = portalPoint(position, gate, destination) + ray.direction * 0.000002;
+            hit = intersectScene(ray.origin, ray.direction, 100, true, 0.000001);
         }
         if (hit.id < 0) continue;
         Object object = objects[hit.id];

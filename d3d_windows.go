@@ -54,7 +54,7 @@ type mappedBuffer struct {
 type float4 [4]float32
 type gpuObject struct {
 	Center, Extent, Color, Optics, Transfer float4
-	Rotation                                float4
+	Rotation, Clip                          float4
 }
 type gpuScene struct {
 	Frame                   [4]uint32
@@ -301,7 +301,8 @@ func packScene(s *renderScene) gpuScene {
 			Extent:   vector4(o.Extent, float32(o.Partner)),
 			Color:    vector4(o.Color, float32(o.Glow)),
 			Optics:   float4{float32(o.Reflection), float32(o.Glass), float32(o.Dispersion), player},
-			Transfer: float4{float32(o.Clip[0]), float32(o.Clip[1]), float32(o.Pick), float32(o.refractiveIndex())},
+			Transfer: float4{0, 0, float32(o.Pick), float32(o.refractiveIndex())},
+			Clip:     float4{float32(o.Clip[0]), float32(o.Clip[1]), float32(o.Clip[2]), float32(o.Clip[3])},
 		}
 	}
 	return data
