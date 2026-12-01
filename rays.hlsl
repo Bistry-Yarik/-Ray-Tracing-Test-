@@ -16,7 +16,7 @@ cbuffer Scene : register(b0) {
     uint4 counts; // light count, portal count
     uint4 lightIndices[16];
     uint4 portalIndices[16];
-    Object objects[62];
+    Object objects[68];
 };
 RWBuffer<uint> pixels : register(u0);
 static const float epsilon = 0.002;
@@ -109,6 +109,15 @@ float3 portalPoint(float3 position, Object entry, Object destination) {
         * (destination.extent.x / entry.extent.x);
 }
 
+int portalDestination(float3 position, Object entry) {
+    int first = (int)entry.extent.w;
+    int alternate = (int)entry.transfer.x - 1;
+    Object exitGate = objects[first];
+    if (alternate >= 0 && dot(exitGate.clip, float4(portalPoint(position, entry, exitGate), 1)) < -0.000001)
+        return alternate;
+    return first;
+}
+
 float3 lightAlong(float3 surfacePoint, float3 normal, Object source, int lightID, int gate) {
     float3 lightPosition = source.center.xyz;
     if (gate >= 0) {
@@ -128,7 +137,9 @@ float3 lightAlong(float3 surfacePoint, float3 normal, Object source, int lightID
         Object entry = objects[gate];
         Object destination = objects[(int)entry.extent.w];
         float remaining = (distance - hit.distance) * destination.extent.x / entry.extent.x;
-        float3 exitPosition = portalPoint(surfacePoint + direction * hit.distance, entry, destination);
+        float3 crossing = surfacePoint + direction * hit.distance;
+        if (portalDestination(crossing, entry) != (int)entry.extent.w) return 0;
+        float3 exitPosition = portalPoint(crossing, entry, destination);
         float3 outgoing = portalDirection(direction, entry, destination);
         hit = intersectScene(exitPosition + outgoing * (2 * epsilon), outgoing, remaining - 2 * epsilon, false);
     }
@@ -241,7 +252,7 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex, out i
             ++steps;
             if (ray.crossedPortal) ++ray.depth;
             ray.crossedPortal = true;
-            Object destination = objects[(int)gate.extent.w];
+            Object destination = objects[portalDestination(position, gate)];
             ray.direction = portalDirection(ray.direction, gate, destination);
             ray.origin = portalPoint(position, gate, destination) + ray.direction * 0.000002;
             hit = intersectScene(ray.origin, ray.direction, 100, true, 0.000001);

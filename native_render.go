@@ -31,14 +31,14 @@ func (a vector) unit() vector {
 }
 
 type renderObject struct {
-	Position, Extent, Color vector
-	Shape                   int // 0: ellipsoid, 1: box, 2: square, 3: round
-	Partner, Pick           int
-	Clip                    [4]float64
-	Reflection, Glass, Glow float64
-	IOR, Dispersion         float64
-	Rotation                [4]float64
-	Player                  bool
+	Position, Extent, Color  vector
+	Shape                    int // 0: ellipsoid, 1: box, 2: square, 3: round
+	Partner, Alternate, Pick int
+	Clip                     [4]float64
+	Reflection, Glass, Glow  float64
+	IOR, Dispersion          float64
+	Rotation                 [4]float64
+	Player                   bool
 }
 
 func (o *renderObject) visibleHit(distance float64, origin, direction vector, nearLimit float64) bool {
@@ -188,6 +188,17 @@ func portalDirection(direction vector, entry, exit *renderObject) vector {
 	return direction.rotate(entry.Rotation, true).rotate(exit.Rotation, false)
 }
 
+func (s *renderScene) portalDestination(point vector, entry *renderObject) *renderObject {
+	exit := &s.Objects[entry.Partner]
+	if entry.Alternate > 0 {
+		position := portalPoint(point, entry, exit)
+		if position.dot(vector{exit.Clip[0], exit.Clip[1], exit.Clip[2]})+exit.Clip[3] < -.000001 {
+			return &s.Objects[entry.Alternate-1]
+		}
+	}
+	return exit
+}
+
 func (s *renderScene) lighting(point, normal vector, current int) vector {
 	var light vector
 	for _, index := range s.lights {
@@ -222,8 +233,12 @@ func (s *renderScene) lighting(point, normal vector, current int) vector {
 				if hit.index != gate {
 					continue
 				}
+				crossing := point.add(direction, hit.t)
+				if s.portalDestination(crossing, entry) != exit {
+					continue
+				}
 				outgoing := portalDirection(direction, entry, exit)
-				exitPoint := portalPoint(point.add(direction, hit.t), entry, exit).add(outgoing, 2*rayBias)
+				exitPoint := portalPoint(crossing, entry, exit).add(outgoing, 2*rayBias)
 				remaining := (distance-hit.t)*exit.Extent[0]/entry.Extent[0] - 2*rayBias
 				hit = s.intersect(exitPoint, outgoing, remaining)
 			}
@@ -273,7 +288,7 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 			depth--
 		}
 		crossedPortal = true
-		exit := &s.Objects[portal.Partner]
+		exit := s.portalDestination(point, portal)
 		direction = portalDirection(direction, portal, exit)
 		origin = portalPoint(point, portal, exit).add(direction, .000002)
 		hit = s.intersectNear(origin, direction, 100, .000001)
@@ -426,16 +441,16 @@ func (s *renderScene) valid() bool {
 	if depth := s.bounceLimit(); depth < 0 || depth != math.Trunc(depth) {
 		return false
 	}
-	if s.Width < 1 || s.Width > 2560 || s.Height < 1 || s.Height > 1440 || len(s.Objects) > 62 {
+	if s.Width < 1 || s.Width > 2560 || s.Height < 1 || s.Height > 1440 || len(s.Objects) > 68 {
 		return false
 	}
 	for _, o := range s.Objects {
-		if o.refractiveIndex() < 1 || o.refractiveIndex() > 3 || o.Dispersion < 0 || o.Dispersion > .3 || o.Pick < 0 || o.Pick > 62 || o.Shape < 0 || o.Shape > 3 || min(o.Extent[0], o.Extent[1], o.Extent[2]) <= 0 ||
+		if o.refractiveIndex() < 1 || o.refractiveIndex() > 3 || o.Dispersion < 0 || o.Dispersion > .3 || o.Pick < 0 || o.Pick > 68 || o.Shape < 0 || o.Shape > 3 || min(o.Extent[0], o.Extent[1], o.Extent[2]) <= 0 ||
 			o.Reflection < 0 || o.Reflection > 1 || o.Glass < 0 || o.Glass > 1 || o.Glow < 0 || o.Glow > 1 ||
 			min(o.Color[0], o.Color[1], o.Color[2]) < 0 || max(o.Color[0], o.Color[1], o.Color[2]) > 1 {
 			return false
 		}
-		if o.Shape >= 2 && (o.Partner < 0 || o.Partner >= len(s.Objects) || s.Objects[o.Partner].Shape < 2) {
+		if o.Shape >= 2 && (o.Partner < 0 || o.Partner >= len(s.Objects) || s.Objects[o.Partner].Shape < 2 || o.Alternate < 0 || o.Alternate > len(s.Objects) || (o.Alternate > 0 && s.Objects[o.Alternate-1].Shape < 2)) {
 			return false
 		}
 	}

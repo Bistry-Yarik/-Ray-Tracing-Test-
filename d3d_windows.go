@@ -62,7 +62,7 @@ type gpuScene struct {
 	Counts                  [4]uint32
 	LightIndices            [64]uint32
 	PortalIndices           [64]uint32
-	Objects                 [62]gpuObject
+	Objects                 [68]gpuObject
 }
 
 type d3dRenderer struct {
@@ -301,7 +301,7 @@ func packScene(s *renderScene) gpuScene {
 			Extent:   vector4(o.Extent, float32(o.Partner)),
 			Color:    vector4(o.Color, float32(o.Glow)),
 			Optics:   float4{float32(o.Reflection), float32(o.Glass), float32(o.Dispersion), player},
-			Transfer: float4{0, 0, float32(o.Pick), float32(o.refractiveIndex())},
+			Transfer: float4{float32(o.Alternate), 0, float32(o.Pick), float32(o.refractiveIndex())},
 			Clip:     float4{float32(o.Clip[0]), float32(o.Clip[1]), float32(o.Clip[2]), float32(o.Clip[3])},
 		}
 	}
