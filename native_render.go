@@ -235,6 +235,8 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		return vector{}
 	}
 	*budget--
+	var rimLight vector
+	throughput := 1.0
 	for hit.index >= 0 && s.Objects[hit.index].Shape >= 2 {
 		portal := &s.Objects[hit.index]
 		point := origin.add(direction, hit.t)
@@ -244,10 +246,14 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 			edge = math.Hypot(x, y)
 		}
 		if edge > portal.Extent[0]*.95 {
-			return portal.Color
+			rimLight = rimLight.add(portal.Color, throughput*(1-portal.Glass+4*portal.Glow))
+			throughput *= portal.Glass
+			if throughput == 0 {
+				return rimLight
+			}
 		}
 		if *budget <= 0 || (crossedPortal && depth == 0) {
-			return vector{}
+			return rimLight
 		}
 		*budget--
 		if crossedPortal {
@@ -258,7 +264,7 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		hit = s.intersect(origin, direction, 100)
 	}
 	if hit.index < 0 {
-		return vector{}
+		return rimLight
 	}
 	o := &s.Objects[hit.index]
 	point := origin.add(direction, hit.t)
@@ -278,7 +284,7 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		}
 	}
 	if depth == 0 {
-		return color
+		return rimLight.add(color, throughput)
 	}
 	incidence := max(0, min(1, -direction.dot(normal)))
 	reflection := vector{o.Reflection, o.Reflection, o.Reflection}
@@ -332,7 +338,7 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 			color[axis] += reflection[axis] * seen[axis]
 		}
 	}
-	return color
+	return rimLight.add(color, throughput)
 }
 
 func (s *renderScene) bounceLimit() float64 {
@@ -346,7 +352,7 @@ func renderFrame(s *renderScene) []byte {
 	depth := s.bounceLimit()
 	s.lights = s.lights[:0]
 	for i, object := range s.Objects {
-		if object.Glow > 0 {
+		if object.Shape < 2 && object.Glow > 0 {
 			s.lights = append(s.lights, i)
 		}
 	}

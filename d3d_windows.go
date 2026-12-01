@@ -283,7 +283,7 @@ func packScene(s *renderScene) gpuScene {
 		data.Right[3] = 1
 	}
 	for i, o := range s.Objects {
-		if o.Glow > 0 {
+		if o.Shape < 2 && o.Glow > 0 {
 			data.LightIndices[data.Counts[0]] = uint32(i)
 			data.Counts[0]++
 		}

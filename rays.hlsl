@@ -213,9 +213,13 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex) {
             float2 local = abs(position.xy - gate.center.xy) / gate.extent.xy;
             float edge = gate.center.w == 3 ? length(local) : max(local.x, local.y);
             if (edge > .95) {
-                result += ray.energy * gate.color.rgb;
-                hit.id = -1;
-                break;
+                float transmission = gate.optics.y;
+                result += ray.energy * gate.color.rgb * (1 - transmission + 4 * gate.color.w);
+                ray.energy *= transmission;
+                if (transmission <= 0) {
+                    hit.id = -1;
+                    break;
+                }
             }
             if (steps >= 128 || (ray.crossedPortal && ray.depth >= (int)forward.w)) {
                 hit.id = -1;
