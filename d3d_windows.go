@@ -276,7 +276,7 @@ func vector4(v vector, w float32) float4 {
 func packScene(s *renderScene) gpuScene {
 	data := gpuScene{
 		Frame: [4]uint32{uint32(s.Width), uint32(s.Height), uint32(len(s.Objects)), uint32(s.Selected + 1)},
-		Eye:   vector4(s.Position, 0), Right: vector4(s.Right, 0),
+		Eye:   vector4(s.Position, float32(s.rayAccuracy())), Right: vector4(s.Right, 0),
 		Up: vector4(s.Up, 0), Forward: vector4(s.Forward, float32(min(s.bounceLimit(), 128))),
 	}
 	if s.Panorama {

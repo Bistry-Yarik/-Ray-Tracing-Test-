@@ -57,15 +57,15 @@ func (o *renderObject) refractiveIndex() float64 {
 }
 
 type renderScene struct {
-	BounceLimit   *float64
-	Width, Height int
-	Position      vector
-	Right, Up     vector
-	Forward       vector
-	Panorama      bool
-	Selected      int
-	Objects       []renderObject
-	lights        []int
+	BounceLimit, RayAccuracy *float64
+	Width, Height            int
+	Position                 vector
+	Right, Up                vector
+	Forward                  vector
+	Panorama                 bool
+	Selected                 int
+	Objects                  []renderObject
+	lights                   []int
 }
 
 const rayBias = .002
@@ -257,7 +257,40 @@ func (s *renderScene) lighting(point, normal vector, current int) vector {
 	return light
 }
 
-func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64, budget *int, spectrum int, crossedPortal bool, visiblePick *int) vector {
+func (a vector) cross(b vector) vector {
+	return vector{a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]}
+}
+
+func rayHash(n uint32) float64 {
+	n = (n ^ (n >> 16)) * 0x7feb352d
+	n = (n ^ (n >> 15)) * 0x846ca68b
+	return float64((n^(n>>16))>>8) / 16777216
+}
+
+func scatterReflection(mirror, normal vector, accuracy float64, seed uint32) vector {
+	if accuracy >= 1 {
+		return mirror
+	}
+	u := rayHash(seed)
+	s, c := math.Sincos(2 * math.Pi * rayHash(seed^0xa511e9b3))
+	axis := vector{0, 1, 0}
+	if math.Abs(normal[1]) >= .99 {
+		axis = vector{1, 0, 0}
+	}
+	tangent := axis.cross(normal).unit()
+	radial := math.Sqrt(u)
+	sample := normal.scale(math.Sqrt(1-u)).add(tangent, radial*c).add(normal.cross(tangent), radial*s)
+	return sample.scale(1-accuracy).add(mirror, accuracy).unit()
+}
+
+func (s *renderScene) rayAccuracy() float64 {
+	if s.RayAccuracy == nil {
+		return 1
+	}
+	return *s.RayAccuracy
+}
+
+func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64, budget *int, spectrum int, crossedPortal bool, visiblePick *int, seed uint32) vector {
 	if *budget <= 0 {
 		return vector{}
 	}
@@ -356,7 +389,7 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		if transmission > .005 {
 			back := point.add(normal, -2*rayBias)
 			out := direction.scale(eta).add(normal, eta*incidence-math.Sqrt(d))
-			seen := s.trace(back, out, s.intersect(back, out, 100), depth-1, budget, mask, crossedPortal, nil)
+			seen := s.trace(back, out, s.intersect(back, out, 100), depth-1, budget, mask, crossedPortal, nil, seed)
 			for axis := range color {
 				if mask&(1<<axis) != 0 {
 					color[axis] += transmission * seen[axis] * (.6 + .4*o.Color[axis])
@@ -365,8 +398,8 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		}
 	}
 	if max(reflection[0], reflection[1], reflection[2]) > .005 {
-		out := direction.add(normal, 2*incidence)
-		seen := s.trace(front, out, s.intersect(front, out, 100), depth-1, budget, spectrum, crossedPortal, nil)
+		out := scatterReflection(direction.add(normal, 2*incidence), normal, s.rayAccuracy(), seed+uint32(128-*budget)*0x9e3779b9)
+		seen := s.trace(front, out, s.intersect(front, out, 100), depth-1, budget, spectrum, crossedPortal, nil, seed)
 		for axis := range color {
 			color[axis] += reflection[axis] * seen[axis]
 		}
@@ -412,7 +445,7 @@ func renderFrame(s *renderScene) []byte {
 					hit := s.intersect(s.Position, direction, 100)
 					budget := 128
 					visiblePick := 0
-					color := s.trace(s.Position, direction, hit, depth, &budget, 7, false, &visiblePick)
+					color := s.trace(s.Position, direction, hit, depth, &budget, 7, false, &visiblePick, uint32(x)+uint32(y)*65537)
 					pick := 0
 					if hit.index >= 0 {
 						pick = s.Objects[hit.index].Pick
@@ -438,6 +471,9 @@ func renderFrame(s *renderScene) []byte {
 }
 
 func (s *renderScene) valid() bool {
+	if accuracy := s.rayAccuracy(); accuracy < 0 || accuracy > 1 {
+		return false
+	}
 	if depth := s.bounceLimit(); depth < 0 || depth != math.Trunc(depth) {
 		return false
 	}

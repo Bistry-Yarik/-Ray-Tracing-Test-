@@ -209,7 +209,25 @@ float addTransmission(uint start, inout int count, Ray ray, float3 position,
     return glass * fresnel;
 }
 
-float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex, out int visibleID) {
+uint rayHash(uint n) {
+    n = (n ^ (n >> 16)) * 0x7feb352du;
+    n = (n ^ (n >> 15)) * 0x846ca68bu;
+    return (n ^ (n >> 16)) >> 8;
+}
+
+float3 reflectedDirection(float3 direction, float3 normal, uint seed) {
+    float3 mirror = reflect(direction, normal);
+    if (eye.w >= 1) return mirror;
+    float u = rayHash(seed) / 16777216.0;
+    float sine, cosine;
+    sincos(6.28318530718 * rayHash(seed ^ 0xa511e9b3u) / 16777216.0, sine, cosine);
+    float3 axis = abs(normal.y) < .99 ? float3(0, 1, 0) : float3(1, 0, 0);
+    float3 tangent = normalize(cross(axis, normal));
+    float3 sampleDirection = sqrt(u) * (cosine * tangent + sine * cross(normal, tangent)) + sqrt(1 - u) * normal;
+    return normalize(lerp(sampleDirection, mirror, eye.w));
+}
+
+float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex, uint seed, out int visibleID) {
     visibleID = -1;
     uint stackStart = threadIndex * 16;
     origins[stackStart] = float4(origin, 0);
@@ -291,7 +309,7 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex, out i
         }
         Ray reflected;
         reflected.origin = surfacePoint + bias;
-        reflected.direction = reflect(ray.direction, normal);
+        reflected.direction = reflectedDirection(ray.direction, normal, seed + (uint)steps * 0x9e3779b9u);
         reflected.energy = ray.energy * reflection;
         reflected.depth = ray.depth + 1;
         reflected.crossedPortal = ray.crossedPortal;
@@ -314,7 +332,7 @@ void main(uint3 thread : SV_DispatchThreadID, uint threadIndex : SV_GroupIndex) 
     }
     Hit hit = intersectScene(eye.xyz, direction, 100, true);
     int visibleID;
-    float3 color = trace(eye.xyz, direction, hit, threadIndex, visibleID);
+    float3 color = trace(eye.xyz, direction, hit, threadIndex, thread.x + thread.y * 65537u, visibleID);
     uint id = hit.id < 0 ? 0 : (uint)objects[hit.id].transfer.z;
     if (id == 0 && hit.id >= 0 && objects[hit.id].optics.w == 0) id = (uint)(hit.id + 1);
     uint visiblePick = visibleID < 0 ? 0 : (uint)objects[visibleID].transfer.z;
