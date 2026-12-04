@@ -39,6 +39,7 @@ type renderObject struct {
 	IOR, Dispersion          float64
 	Rotation                 [4]float64
 	Player                   bool
+	Accuracy                 *float64
 }
 
 func (o *renderObject) visibleHit(distance float64, origin, direction vector, nearLimit float64) bool {
@@ -57,15 +58,15 @@ func (o *renderObject) refractiveIndex() float64 {
 }
 
 type renderScene struct {
-	BounceLimit, RayAccuracy *float64
-	Width, Height            int
-	Position                 vector
-	Right, Up                vector
-	Forward                  vector
-	Panorama                 bool
-	Selected                 int
-	Objects                  []renderObject
-	lights                   []int
+	BounceLimit   *float64
+	Width, Height int
+	Position      vector
+	Right, Up     vector
+	Forward       vector
+	Panorama      bool
+	Selected      int
+	Objects       []renderObject
+	lights        []int
 }
 
 const rayBias = .002
@@ -267,12 +268,13 @@ func rayHash(n uint32) float64 {
 	return float64((n^(n>>16))>>8) / 16777216
 }
 
-func scatterDirection(outgoing, normal vector, accuracy float64, seed uint32) vector {
+func scatterDirection(outgoing, normal vector, accuracy float64, seed uint32, raySample int, scattered *bool) vector {
 	if accuracy >= 1 {
 		return outgoing
 	}
-	u := rayHash(seed)
-	s, c := math.Sincos(2 * math.Pi * rayHash(seed^0xa511e9b3))
+	*scattered = true
+	u := (rayHash(seed) + float64(raySample)) / 4
+	s, c := math.Sincos(2 * math.Pi * (rayHash(seed^0xa511e9b3) + float64(raySample)*.618034))
 	axis := vector{0, 1, 0}
 	if math.Abs(normal[1]) >= .99 {
 		axis = vector{1, 0, 0}
@@ -283,14 +285,14 @@ func scatterDirection(outgoing, normal vector, accuracy float64, seed uint32) ve
 	return sample.scale(1-accuracy).add(outgoing, accuracy).unit()
 }
 
-func (s *renderScene) rayAccuracy() float64 {
-	if s.RayAccuracy == nil {
+func (o renderObject) rayAccuracy() float64 {
+	if o.Accuracy == nil {
 		return 1
 	}
-	return *s.RayAccuracy
+	return *o.Accuracy
 }
 
-func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64, budget *int, spectrum int, crossedPortal bool, visiblePick *int, seed uint32) vector {
+func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64, budget *int, spectrum int, crossedPortal bool, visiblePick *int, seed uint32, raySample int, scattered *bool) vector {
 	if *budget <= 0 {
 		return vector{}
 	}
@@ -389,8 +391,8 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		if transmission > .005 {
 			back := point.add(normal, -2*rayBias)
 			refracted := direction.scale(eta).add(normal, eta*incidence-math.Sqrt(d))
-			out := scatterDirection(refracted, normal.scale(-1), s.rayAccuracy(), (seed+uint32(128-*budget)*0x9e3779b9)^0x85ebca6b)
-			seen := s.trace(back, out, s.intersect(back, out, 100), depth-1, budget, mask, crossedPortal, nil, seed)
+			out := scatterDirection(refracted, normal.scale(-1), o.rayAccuracy(), (seed+uint32(128-*budget)*0x9e3779b9)^0x85ebca6b, raySample, scattered)
+			seen := s.trace(back, out, s.intersect(back, out, 100), depth-1, budget, mask, crossedPortal, nil, seed, raySample, scattered)
 			for axis := range color {
 				if mask&(1<<axis) != 0 {
 					color[axis] += transmission * seen[axis] * (.6 + .4*o.Color[axis])
@@ -399,8 +401,8 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		}
 	}
 	if max(reflection[0], reflection[1], reflection[2]) > .005 {
-		out := scatterDirection(direction.add(normal, 2*incidence), normal, s.rayAccuracy(), seed+uint32(128-*budget)*0x9e3779b9)
-		seen := s.trace(front, out, s.intersect(front, out, 100), depth-1, budget, spectrum, crossedPortal, nil, seed)
+		out := scatterDirection(direction.add(normal, 2*incidence), normal, o.rayAccuracy(), seed+uint32(128-*budget)*0x9e3779b9, raySample, scattered)
+		seen := s.trace(front, out, s.intersect(front, out, 100), depth-1, budget, spectrum, crossedPortal, nil, seed, raySample, scattered)
 		for axis := range color {
 			color[axis] += reflection[axis] * seen[axis]
 		}
@@ -446,7 +448,16 @@ func renderFrame(s *renderScene) []byte {
 					hit := s.intersect(s.Position, direction, 100)
 					budget := 128
 					visiblePick := 0
-					color := s.trace(s.Position, direction, hit, depth, &budget, 7, false, &visiblePick, uint32(x)+uint32(y)*65537)
+					seed := uint32(x) + uint32(y)*65537
+					scattered := false
+					color := s.trace(s.Position, direction, hit, depth, &budget, 7, false, &visiblePick, seed, 0, &scattered)
+					if scattered {
+						for sample := 1; sample < 4; sample++ {
+							budget = 128
+							color = color.add(s.trace(s.Position, direction, hit, depth, &budget, 7, false, nil, seed, sample, &scattered), 1)
+						}
+						color = color.scale(.25)
+					}
 					pick := 0
 					if hit.index >= 0 {
 						pick = s.Objects[hit.index].Pick
@@ -472,9 +483,6 @@ func renderFrame(s *renderScene) []byte {
 }
 
 func (s *renderScene) valid() bool {
-	if accuracy := s.rayAccuracy(); accuracy < 0 || accuracy > 1 {
-		return false
-	}
 	if depth := s.bounceLimit(); depth < 0 || depth != math.Trunc(depth) {
 		return false
 	}
@@ -482,6 +490,9 @@ func (s *renderScene) valid() bool {
 		return false
 	}
 	for _, o := range s.Objects {
+		if o.rayAccuracy() < 0 || o.rayAccuracy() > 1 {
+			return false
+		}
 		if o.refractiveIndex() < 1 || o.refractiveIndex() > 3 || o.Dispersion < 0 || o.Dispersion > .3 || o.Pick < 0 || o.Pick > 68 || o.Shape < 0 || o.Shape > 3 || min(o.Extent[0], o.Extent[1], o.Extent[2]) <= 0 ||
 			o.Reflection < 0 || o.Reflection > 1 || o.Glass < 0 || o.Glass > 1 || o.Glow < 0 || o.Glow > 1 ||
 			min(o.Color[0], o.Color[1], o.Color[2]) < 0 || max(o.Color[0], o.Color[1], o.Color[2]) > 1 {

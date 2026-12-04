@@ -276,7 +276,7 @@ func vector4(v vector, w float32) float4 {
 func packScene(s *renderScene) gpuScene {
 	data := gpuScene{
 		Frame: [4]uint32{uint32(s.Width), uint32(s.Height), uint32(len(s.Objects)), uint32(s.Selected + 1)},
-		Eye:   vector4(s.Position, float32(s.rayAccuracy())), Right: vector4(s.Right, 0),
+		Eye:   vector4(s.Position, 0), Right: vector4(s.Right, 0),
 		Up: vector4(s.Up, 0), Forward: vector4(s.Forward, float32(min(s.bounceLimit(), 128))),
 	}
 	if s.Panorama {
@@ -301,7 +301,7 @@ func packScene(s *renderScene) gpuScene {
 			Extent:   vector4(o.Extent, float32(o.Partner)),
 			Color:    vector4(o.Color, float32(o.Glow)),
 			Optics:   float4{float32(o.Reflection), float32(o.Glass), float32(o.Dispersion), player},
-			Transfer: float4{float32(o.Alternate), 0, float32(o.Pick), float32(o.refractiveIndex())},
+			Transfer: float4{float32(o.Alternate), float32(o.rayAccuracy()), float32(o.Pick), float32(o.refractiveIndex())},
 			Clip:     float4{float32(o.Clip[0]), float32(o.Clip[1]), float32(o.Clip[2]), float32(o.Clip[3])},
 		}
 	}
