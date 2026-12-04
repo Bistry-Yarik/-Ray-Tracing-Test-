@@ -267,9 +267,9 @@ func rayHash(n uint32) float64 {
 	return float64((n^(n>>16))>>8) / 16777216
 }
 
-func scatterReflection(mirror, normal vector, accuracy float64, seed uint32) vector {
+func scatterDirection(outgoing, normal vector, accuracy float64, seed uint32) vector {
 	if accuracy >= 1 {
-		return mirror
+		return outgoing
 	}
 	u := rayHash(seed)
 	s, c := math.Sincos(2 * math.Pi * rayHash(seed^0xa511e9b3))
@@ -280,7 +280,7 @@ func scatterReflection(mirror, normal vector, accuracy float64, seed uint32) vec
 	tangent := axis.cross(normal).unit()
 	radial := math.Sqrt(u)
 	sample := normal.scale(math.Sqrt(1-u)).add(tangent, radial*c).add(normal.cross(tangent), radial*s)
-	return sample.scale(1-accuracy).add(mirror, accuracy).unit()
+	return sample.scale(1-accuracy).add(outgoing, accuracy).unit()
 }
 
 func (s *renderScene) rayAccuracy() float64 {
@@ -388,7 +388,8 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		transmission := glass * (1 - fresnel)
 		if transmission > .005 {
 			back := point.add(normal, -2*rayBias)
-			out := direction.scale(eta).add(normal, eta*incidence-math.Sqrt(d))
+			refracted := direction.scale(eta).add(normal, eta*incidence-math.Sqrt(d))
+			out := scatterDirection(refracted, normal.scale(-1), s.rayAccuracy(), (seed+uint32(128-*budget)*0x9e3779b9)^0x85ebca6b)
 			seen := s.trace(back, out, s.intersect(back, out, 100), depth-1, budget, mask, crossedPortal, nil, seed)
 			for axis := range color {
 				if mask&(1<<axis) != 0 {
@@ -398,7 +399,7 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		}
 	}
 	if max(reflection[0], reflection[1], reflection[2]) > .005 {
-		out := scatterReflection(direction.add(normal, 2*incidence), normal, s.rayAccuracy(), seed+uint32(128-*budget)*0x9e3779b9)
+		out := scatterDirection(direction.add(normal, 2*incidence), normal, s.rayAccuracy(), seed+uint32(128-*budget)*0x9e3779b9)
 		seen := s.trace(front, out, s.intersect(front, out, 100), depth-1, budget, spectrum, crossedPortal, nil, seed)
 		for axis := range color {
 			color[axis] += reflection[axis] * seen[axis]

@@ -190,41 +190,41 @@ void pushRay(uint start, inout int count, Ray ray, int limit) {
     }
 }
 
-float addTransmission(uint start, inout int count, Ray ray, float3 position,
-                       float3 normal, bool front, float index, float3 mask,
-                       float glass, float3 tint, float cosine) {
-    float3 spectrum = ray.energy * mask;
-    if (max(spectrum.x, max(spectrum.y, spectrum.z)) < .005) return 0;
-    index = max(1, index);
-    float3 direction = refract(ray.direction, normal, front ? 1.0 / index : index);
-    float base = (index - 1) / (index + 1);
-    float fresnel = dot(direction, direction) < .5 ? 1 : base * base + (1 - base * base) * pow(1 - cosine, 5);
-    Ray child;
-    child.origin = position;
-    child.direction = direction;
-    child.energy = spectrum * glass * (1 - fresnel) * tint;
-    child.depth = ray.depth + 1;
-    child.crossedPortal = ray.crossedPortal;
-    pushRay(start, count, child, 15);
-    return glass * fresnel;
-}
-
 uint rayHash(uint n) {
     n = (n ^ (n >> 16)) * 0x7feb352du;
     n = (n ^ (n >> 15)) * 0x846ca68bu;
     return (n ^ (n >> 16)) >> 8;
 }
 
-float3 reflectedDirection(float3 direction, float3 normal, uint seed) {
-    float3 mirror = reflect(direction, normal);
-    if (eye.w >= 1) return mirror;
+float3 scatterDirection(float3 outgoing, float3 normal, uint seed) {
+    if (eye.w >= 1) return outgoing;
     float u = rayHash(seed) / 16777216.0;
     float sine, cosine;
     sincos(6.28318530718 * rayHash(seed ^ 0xa511e9b3u) / 16777216.0, sine, cosine);
     float3 axis = abs(normal.y) < .99 ? float3(0, 1, 0) : float3(1, 0, 0);
     float3 tangent = normalize(cross(axis, normal));
     float3 sampleDirection = sqrt(u) * (cosine * tangent + sine * cross(normal, tangent)) + sqrt(1 - u) * normal;
-    return normalize(lerp(sampleDirection, mirror, eye.w));
+    return normalize(lerp(sampleDirection, outgoing, eye.w));
+}
+
+float addTransmission(uint start, inout int count, Ray ray, float3 position,
+                       float3 normal, bool front, float index, float3 mask,
+                       float glass, float3 tint, float cosine, uint seed) {
+    float3 spectrum = ray.energy * mask;
+    if (max(spectrum.x, max(spectrum.y, spectrum.z)) < .005) return 0;
+    index = max(1, index);
+    float3 direction = refract(ray.direction, normal, front ? 1.0 / index : index);
+    float base = (index - 1) / (index + 1);
+    float fresnel = dot(direction, direction) < .5 ? 1 : base * base + (1 - base * base) * pow(1 - cosine, 5);
+    if (fresnel >= 1) return glass;
+    Ray child;
+    child.origin = position;
+    child.direction = scatterDirection(direction, -normal, seed);
+    child.energy = spectrum * glass * (1 - fresnel) * tint;
+    child.depth = ray.depth + 1;
+    child.crossedPortal = ray.crossedPortal;
+    pushRay(start, count, child, 15);
+    return glass * fresnel;
 }
 
 float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex, uint seed, out int visibleID) {
@@ -291,25 +291,26 @@ float3 trace(float3 origin, float3 direction, Hit first, uint threadIndex, uint 
         if (ray.depth >= (int)forward.w) continue;
         float cosine = saturate(-dot(ray.direction, normal));
         float3 reflection = object.optics.x;
+        uint bounceSeed = seed + (uint)steps * 0x9e3779b9u;
         if (glass > 0) {
             float index = object.transfer.w;
             float3 tint = .6 + .4 * object.color.rgb;
             float3 position = surfacePoint - bias;
             if (object.optics.z > 0) {
                 reflection.r += addTransmission(stackStart, count, ray, position, normal, front,
-                    index - object.optics.z, float3(1, 0, 0), glass, tint, cosine);
+                    index - object.optics.z, float3(1, 0, 0), glass, tint, cosine, bounceSeed ^ 0x85ebca6bu);
                 reflection.g += addTransmission(stackStart, count, ray, position, normal, front,
-                    index, float3(0, 1, 0), glass, tint, cosine);
+                    index, float3(0, 1, 0), glass, tint, cosine, bounceSeed ^ 0x85ebca6bu);
                 reflection.b += addTransmission(stackStart, count, ray, position, normal, front,
-                    index + object.optics.z, float3(0, 0, 1), glass, tint, cosine);
+                    index + object.optics.z, float3(0, 0, 1), glass, tint, cosine, bounceSeed ^ 0x85ebca6bu);
             } else {
                 reflection += addTransmission(stackStart, count, ray, position, normal, front,
-                    index, float3(1, 1, 1), glass, tint, cosine);
+                    index, float3(1, 1, 1), glass, tint, cosine, bounceSeed ^ 0x85ebca6bu);
             }
         }
         Ray reflected;
         reflected.origin = surfacePoint + bias;
-        reflected.direction = reflectedDirection(ray.direction, normal, seed + (uint)steps * 0x9e3779b9u);
+        reflected.direction = scatterDirection(reflect(ray.direction, normal), normal, bounceSeed);
         reflected.energy = ray.energy * reflection;
         reflected.depth = ray.depth + 1;
         reflected.crossedPortal = ray.crossedPortal;
