@@ -262,24 +262,19 @@ func (a vector) cross(b vector) vector {
 	return vector{a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]}
 }
 
-func rayHash(n uint32) float64 {
-	n = (n ^ (n >> 16)) * 0x7feb352d
-	n = (n ^ (n >> 15)) * 0x846ca68b
-	return float64((n^(n>>16))>>8) / 16777216
-}
-
-func scatterDirection(outgoing, normal vector, accuracy float64, seed uint32, raySample int, scattered *bool) vector {
+func scatterDirection(outgoing, normal vector, accuracy float64, raySample int, phase float64, scattered *bool) vector {
 	if accuracy >= 1 {
 		return outgoing
 	}
 	*scattered = true
-	u := (rayHash(seed) + float64(raySample)) / 4
-	s, c := math.Sincos(2 * math.Pi * (rayHash(seed^0xa511e9b3) + float64(raySample)*.618034))
-	axis := vector{0, 1, 0}
-	if math.Abs(normal[1]) >= .99 {
-		axis = vector{1, 0, 0}
+	u := (float64(raySample) + .5) / 8
+	s, c := math.Sincos(2 * math.Pi * (phase + float64(raySample)*.618034))
+	x, y, z := normal[0], normal[1], normal[2]
+	tangent := vector{0, -1, 0}
+	if z >= -.999999 {
+		a := 1 / (1 + z)
+		tangent = vector{1 - x*x*a, -x * y * a, -x}
 	}
-	tangent := axis.cross(normal).unit()
 	radial := math.Sqrt(u)
 	sample := normal.scale(math.Sqrt(1-u)).add(tangent, radial*c).add(normal.cross(tangent), radial*s)
 	return sample.scale(1-accuracy).add(outgoing, accuracy).unit()
@@ -292,7 +287,7 @@ func (o renderObject) rayAccuracy() float64 {
 	return *o.Accuracy
 }
 
-func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64, budget *int, spectrum int, crossedPortal bool, visiblePick *int, seed uint32, raySample int, scattered *bool) vector {
+func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64, budget *int, spectrum int, crossedPortal bool, visiblePick *int, raySample int, scattered *bool) vector {
 	if *budget <= 0 {
 		return vector{}
 	}
@@ -391,8 +386,8 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		if transmission > .005 {
 			back := point.add(normal, -2*rayBias)
 			refracted := direction.scale(eta).add(normal, eta*incidence-math.Sqrt(d))
-			out := scatterDirection(refracted, normal.scale(-1), o.rayAccuracy(), (seed+uint32(128-*budget)*0x9e3779b9)^0x85ebca6b, raySample, scattered)
-			seen := s.trace(back, out, s.intersect(back, out, 100), depth-1, budget, mask, crossedPortal, nil, seed, raySample, scattered)
+			out := scatterDirection(refracted, normal.scale(-1), o.rayAccuracy(), raySample, .25, scattered)
+			seen := s.trace(back, out, s.intersect(back, out, 100), depth-1, budget, mask, crossedPortal, nil, raySample, scattered)
 			for axis := range color {
 				if mask&(1<<axis) != 0 {
 					color[axis] += transmission * seen[axis] * (.6 + .4*o.Color[axis])
@@ -401,8 +396,8 @@ func (s *renderScene) trace(origin, direction vector, hit rayHit, depth float64,
 		}
 	}
 	if max(reflection[0], reflection[1], reflection[2]) > .005 {
-		out := scatterDirection(direction.add(normal, 2*incidence), normal, o.rayAccuracy(), seed+uint32(128-*budget)*0x9e3779b9, raySample, scattered)
-		seen := s.trace(front, out, s.intersect(front, out, 100), depth-1, budget, spectrum, crossedPortal, nil, seed, raySample, scattered)
+		out := scatterDirection(direction.add(normal, 2*incidence), normal, o.rayAccuracy(), raySample, 0, scattered)
+		seen := s.trace(front, out, s.intersect(front, out, 100), depth-1, budget, spectrum, crossedPortal, nil, raySample, scattered)
 		for axis := range color {
 			color[axis] += reflection[axis] * seen[axis]
 		}
@@ -448,15 +443,14 @@ func renderFrame(s *renderScene) []byte {
 					hit := s.intersect(s.Position, direction, 100)
 					budget := 128
 					visiblePick := 0
-					seed := uint32(x) + uint32(y)*65537
 					scattered := false
-					color := s.trace(s.Position, direction, hit, depth, &budget, 7, false, &visiblePick, seed, 0, &scattered)
+					color := s.trace(s.Position, direction, hit, depth, &budget, 7, false, &visiblePick, 0, &scattered)
 					if scattered {
-						for sample := 1; sample < 4; sample++ {
+						for sample := 1; sample < 8; sample++ {
 							budget = 128
-							color = color.add(s.trace(s.Position, direction, hit, depth, &budget, 7, false, nil, seed, sample, &scattered), 1)
+							color = color.add(s.trace(s.Position, direction, hit, depth, &budget, 7, false, nil, sample, &scattered), 1)
 						}
-						color = color.scale(.25)
+						color = color.scale(.125)
 					}
 					pick := 0
 					if hit.index >= 0 {
