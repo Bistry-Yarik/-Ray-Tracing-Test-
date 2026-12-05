@@ -277,7 +277,8 @@ func scatterDirection(outgoing, normal vector, accuracy float64, raySample int, 
 	}
 	radial := math.Sqrt(u)
 	sample := normal.scale(math.Sqrt(1-u)).add(tangent, radial*c).add(normal.cross(tangent), radial*s)
-	return sample.scale(1-accuracy).add(outgoing, accuracy).unit()
+	clarity := accuracy * accuracy
+	return sample.scale(1-clarity).add(outgoing, clarity).unit()
 }
 
 func (o renderObject) rayAccuracy() float64 {

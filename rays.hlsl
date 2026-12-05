@@ -199,7 +199,7 @@ float3 scatterDirection(float3 outgoing, float3 normal, float accuracy, int rayS
     float3 tangent = normal.z < -0.999999 ? float3(0, -1, 0)
         : float3(1 - normal.x * normal.x * a, -normal.x * normal.y * a, -normal.x);
     float3 sampleDirection = sqrt(u) * (cosine * tangent + sine * cross(normal, tangent)) + sqrt(1 - u) * normal;
-    return normalize(lerp(sampleDirection, outgoing, accuracy));
+    return normalize(lerp(sampleDirection, outgoing, accuracy * accuracy));
 }
 
 float addTransmission(uint start, inout int count, Ray ray, float3 position,
